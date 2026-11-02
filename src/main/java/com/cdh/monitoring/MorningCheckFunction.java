@@ -308,7 +308,7 @@ public class MorningCheckFunction {
 
     // Weekly trends: seven completed calendar days (database timezone).
     private static final String SQL_WEEKLY_GOLDEN = """
-        with days as (select generate_series(current_date - 7, current_date - 1, 1)::date as day),
+        with days as (select generate_series((current_date - 7)::timestamp, (current_date - 1)::timestamp, interval '1 day')::date as day),
         c as (select b_credate::date as day, count(*) as n from semarchy_data_location_account.md_account
               where b_credate >= current_date - 7 and b_credate < current_date group by 1),
         u as (select b_upddate::date as day, count(*) as n from semarchy_data_location_account.md_account
@@ -319,7 +319,7 @@ public class MorningCheckFunction {
 
     // Rejections are a proxy based on SD_ACCOUNT error status; validate the definition in UAT.
     private static final String SQL_WEEKLY_REJECTIONS = """
-        with days as (select generate_series(current_date - 7, current_date - 1, 1)::date as day),
+        with days as (select generate_series((current_date - 7)::timestamp, (current_date - 1)::timestamp, interval '1 day')::date as day),
         a as (select b_credate::date as day, count(*) as rejected
               from semarchy_data_location_account.sd_account
               where b_credate >= current_date - 7 and b_credate < current_date
@@ -330,7 +330,7 @@ public class MorningCheckFunction {
 
     // DU rows are matching suspects, NOT confirmed merges.
     private static final String SQL_WEEKLY_MATCHING = """
-        with days as (select generate_series(current_date - 7, current_date - 1, 1)::date as day),
+        with days as (select generate_series((current_date - 7)::timestamp, (current_date - 1)::timestamp, interval '1 day')::date as day),
         a as (select b_credate::date as day, count(*) as suspects
               from semarchy_data_location_account.du_account
               where b_credate >= current_date - 7 and b_credate < current_date group by 1)
@@ -339,7 +339,7 @@ public class MorningCheckFunction {
         """;
 
     private static final String SQL_WEEKLY_JOBS = """
-        with days as (select generate_series(current_date - 7, current_date - 1, 1)::date as day),
+        with days as (select generate_series((current_date - 7)::timestamp, (current_date - 1)::timestamp, interval '1 day')::date as day),
         a as (select upddate::date as day,
                  count(*) filter (where status in ('FAILED','ERROR','SUSPENDED')) as errors,
                  count(*) as total
@@ -350,7 +350,7 @@ public class MorningCheckFunction {
         """;
 
     private static final String SQL_WEEKLY_NOTIFICATIONS = """
-        with days as (select generate_series(current_date - 7, current_date - 1, 1)::date as day),
+        with days as (select generate_series((current_date - 7)::timestamp, (current_date - 1)::timestamp, interval '1 day')::date as day),
         a as (select coalesce("timestamp",upddate,credate)::date as day,
                  count(*) filter (where execution_status in ('FAILED','ERROR','SUSPENDED')) as errors,
                  count(*) as total
