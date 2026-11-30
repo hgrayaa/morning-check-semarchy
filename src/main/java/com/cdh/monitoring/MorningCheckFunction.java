@@ -4,37 +4,277 @@ import com.microsoft.azure.functions.ExecutionContext;
 import com.microsoft.azure.functions.annotation.FunctionName;
 import com.microsoft.azure.functions.annotation.TimerTrigger;
 
-import java.time.LocalDateTime;
-import java.time.ZonedDateTime;
-import java.time.ZoneId;
+import java.sql.Connection;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 
 /**
  * Morning Check – Semarchy xDM (Java Azure Function)
  *
- * Sections included (validated):
- *  - Jobs & Integration (mta_integ_batch)
- *  - Volume & Activity (Golden + errors + loads + golden by status)
- *  - Matching & Survivorship (DU_ACCOUNT + b_matchrule)
- *  - Data Notifications (mta_data_notif + mta_data_notif_log)
+ * Email sections:
+ *  - 00 Incidents to handle now (only when something is active)
+ *  - 01 Rolling 24-hour summary, compared with the previous 24 hours (incl. rapprochement rate
+ *       and merge suggestions waiting for a decision)
+ *  - 02 Weekly activity (7 full days) compared with the previous 7 days
+ *  - 03 Monthly trend (30 full days, 6 buckets of 5 days) compared with the previous 30 days
+ *  - 04 Technical tables for the last 24 hours
+ *  - 05 Current state and diagnostics
  *
- * Notes:
- *  - Adjust schema/table names if your DataLocation schema differs.
- *  - Ensure DbUtil.query() returns List<Map<String,Object>> and toHtmlTable() renders it.
+ * Golden records are counted in GD_ACCOUNT (Account is a fuzzy-matched entity:
+ * MD_ACCOUNT holds master records, GD_ACCOUNT holds golden records).
+ *
+ * The HTML only uses tables and inline styles (no JavaScript, no CSS gradients)
+ * so that it renders the same way in Outlook.
  */
 public class MorningCheckFunction {
     private static final String MONITORING_TIMEZONE = getenv("MONITORING_TIMEZONE", "Europe/Paris");
     private static final boolean SKIP_WEEKEND = Boolean.parseBoolean(getenv("SKIP_WEEKEND", "true"));
 
-    // ✅ Scheduling:
-    //   - Production example: "0 30 7 * * *"  (07:30 UTC)
-    //   - Quick test:         "0 */5 * * * *" (every 5 minutes)
+    // Scheduling: the CRON is evaluated in UTC unless the Function App sets WEBSITE_TIME_ZONE
+    // (see README). "0 30 7 * * *" = 07:30 UTC = 08:30 Paris in winter, 09:30 in summer.
     private static final String CRON = "0 30 7 * * *";
 
-    // ---------- A) Jobs & Integration ----------
+    private static final String APPLICATION_NAME = "MorningCheck";
+
+    // Thresholds can be configured via App Settings.
+    private static final int ENGINE_STOPPED_HOURS = Integer.parseInt(getenv("ENGINE_STOPPED_HOURS", "8"));
+    private static final int STUCK_MINUTES = Integer.parseInt(getenv("STUCK_MINUTES", "60"));
+    private static final int STATEMENT_TIMEOUT_SECONDS =
+            Integer.parseInt(getenv("STATEMENT_TIMEOUT_SECONDS", "120"));
+    private static final int DETAIL_MAX_ROWS = Integer.parseInt(getenv("DETAIL_MAX_ROWS", "30"));
+
+    /** Number of full calendar days loaded for the charts: 30 shown + 30 for the comparison. */
+    private static final int TREND_DAYS = 60;
+
+    // ---------- 01) Rolling 24 h snapshot, with the previous 24 h for comparison ----------
+    private static final String SQL_DAILY_SNAPSHOT = """
+        with g as (
+          select
+            count(*) filter (where b_credate >= now() - interval '24 hours') as golden_created,
+            count(*) filter (where b_credate >= now() - interval '48 hours'
+                               and b_credate <  now() - interval '24 hours') as golden_created_prev,
+            count(*) filter (where b_upddate >= now() - interval '24 hours') as golden_updated,
+            count(*) filter (where b_upddate >= now() - interval '48 hours'
+                               and b_upddate <  now() - interval '24 hours') as golden_updated_prev
+          from semarchy_data_location_account.gd_account
+          where b_credate >= now() - interval '48 hours'
+             or b_upddate >= now() - interval '48 hours'
+        ),
+        r as (
+          select
+            count(*) filter (where b_credate >= now() - interval '24 hours') as rejected,
+            count(*) filter (where b_credate <  now() - interval '24 hours') as rejected_prev
+          from semarchy_data_location_account.sd_account
+          where b_credate >= now() - interval '48 hours'
+            and b_error_status is not null
+        ),
+        s as (
+          select
+            count(*) filter (where b_credate >= now() - interval '24 hours') as suspects,
+            count(*) filter (where b_credate <  now() - interval '24 hours') as suspects_prev
+          from semarchy_data_location_account.du_account
+          where b_credate >= now() - interval '48 hours'
+        ),
+        j as (
+          select
+            count(*) filter (where upddate >= now() - interval '24 hours') as job_total,
+            count(*) filter (where upddate <  now() - interval '24 hours') as job_total_prev,
+            count(*) filter (where upddate >= now() - interval '24 hours'
+                               and status in ('FAILED','ERROR','SUSPENDED')) as job_errors,
+            count(*) filter (where upddate <  now() - interval '24 hours'
+                               and status in ('FAILED','ERROR','SUSPENDED')) as job_errors_prev
+          from semarchy_repository.mta_integ_batch
+          where upddate >= now() - interval '48 hours'
+        ),
+        n as (
+          select
+            count(*) filter (where ts >= now() - interval '24 hours') as notif_total,
+            count(*) filter (where ts <  now() - interval '24 hours') as notif_total_prev,
+            count(*) filter (where ts >= now() - interval '24 hours'
+                               and execution_status in ('FAILED','ERROR','SUSPENDED')) as notif_errors,
+            count(*) filter (where ts <  now() - interval '24 hours'
+                               and execution_status in ('FAILED','ERROR','SUSPENDED')) as notif_errors_prev
+          from (
+            select coalesce("timestamp", upddate, credate) as ts, execution_status
+            from semarchy_repository.mta_data_notif_log
+          ) x
+          where ts >= now() - interval '48 hours'
+        ),
+        m as (
+          -- New masters and how many joined a golden that already existed before them.
+          -- Within a job the golden is certified after the master, so a golden created
+          -- by the same load has b_credate >= the master's b_credate.
+          select
+            count(*) filter (where md.b_credate >= now() - interval '24 hours') as masters_new,
+            count(*) filter (where md.b_credate <  now() - interval '24 hours') as masters_new_prev,
+            count(*) filter (where md.b_credate >= now() - interval '24 hours'
+                               and gd.b_credate < md.b_credate) as masters_attached,
+            count(*) filter (where md.b_credate <  now() - interval '24 hours'
+                               and gd.b_credate < md.b_credate) as masters_attached_prev
+          from semarchy_data_location_account.md_account md
+          left join semarchy_data_location_account.gd_account gd
+            on gd.account_id = md.account_id
+          where md.b_credate >= now() - interval '48 hours'
+        )
+        select * from g, r, s, j, n, m;
+        """;
+
+    // ---------- 01) Merge suggestions waiting for a decision (current state) ----------
+    private static final String SQL_SUGGESTED_MERGES = """
+        select count(*) as suggested_merges
+        from semarchy_data_location_account.gd_account
+        where b_hassuggmerge;
+        """;
+
+    // ---------- 02/03) Daily trend over the last 60 full calendar days ----------
+    // The last 30 days are drawn; the 30 days before are only used for the comparison.
+    private static final String SQL_DAILY_TREND = """
+        with days as (
+          select generate_series(
+              (current_date - %1$d)::timestamp,
+              (current_date - 1)::timestamp,
+              interval '1 day'
+          )::date as day
+        ),
+        gc as (
+          select b_credate::date as day, count(*) as nb
+          from semarchy_data_location_account.gd_account
+          where b_credate >= current_date - %1$d and b_credate < current_date
+          group by 1
+        ),
+        gu as (
+          select b_upddate::date as day, count(*) as nb
+          from semarchy_data_location_account.gd_account
+          where b_upddate >= current_date - %1$d and b_upddate < current_date
+          group by 1
+        ),
+        rej as (
+          select b_credate::date as day, count(*) as nb
+          from semarchy_data_location_account.sd_account
+          where b_credate >= current_date - %1$d and b_credate < current_date
+            and b_error_status is not null
+          group by 1
+        ),
+        matching as (
+          select b_credate::date as day, count(*) as nb
+          from semarchy_data_location_account.du_account
+          where b_credate >= current_date - %1$d and b_credate < current_date
+          group by 1
+        ),
+        jobs as (
+          select upddate::date as day,
+                 count(*) as total,
+                 count(*) filter (where status in ('FAILED','ERROR','SUSPENDED')) as errors
+          from semarchy_repository.mta_integ_batch
+          where upddate >= current_date - %1$d and upddate < current_date
+          group by 1
+        ),
+        notifs as (
+          select coalesce("timestamp",upddate,credate)::date as day,
+                 count(*) as total,
+                 count(*) filter (
+                    where execution_status in ('FAILED','ERROR','SUSPENDED')
+                 ) as errors
+          from semarchy_repository.mta_data_notif_log
+          where coalesce("timestamp",upddate,credate) >= current_date - %1$d
+            and coalesce("timestamp",upddate,credate) < current_date
+          group by 1
+        ),
+        mst as (
+          select md.b_credate::date as day,
+                 count(*) as total,
+                 count(*) filter (where gd.b_credate < md.b_credate) as attached
+          from semarchy_data_location_account.md_account md
+          left join semarchy_data_location_account.gd_account gd
+            on gd.account_id = md.account_id
+          where md.b_credate >= current_date - %1$d and md.b_credate < current_date
+          group by 1
+        )
+        select d.day,
+               coalesce(gc.nb,0) as golden_created,
+               coalesce(gu.nb,0) as golden_updated,
+               coalesce(rej.nb,0) as rejected,
+               coalesce(matching.nb,0) as suspects,
+               coalesce(jobs.errors,0) as job_errors,
+               coalesce(jobs.total,0) as job_total,
+               coalesce(notifs.errors,0) as notif_errors,
+               coalesce(notifs.total,0) as notif_total,
+               coalesce(mst.total,0) as masters_new,
+               coalesce(mst.attached,0) as masters_attached
+        from days d
+        left join gc       on gc.day = d.day
+        left join gu       on gu.day = d.day
+        left join rej      on rej.day = d.day
+        left join matching on matching.day = d.day
+        left join jobs     on jobs.day = d.day
+        left join notifs   on notifs.day = d.day
+        left join mst      on mst.day = d.day
+        order by d.day;
+        """.formatted(TREND_DAYS);
+
+    // ---------- 00) Active issues: latest state per job and location / notification ----------
+    private static final String SQL_ACTIVE_JOB_ERRORS = """
+        select datalocation,job_name,status,upddate,batchid,job_message from (
+          select coalesce(mdl."name",'(unknown)') as datalocation,mib.job_name,mib.status,
+                 mib.upddate,mib.batchid,left(coalesce(mib.job_message,''),400) as job_message,
+                 row_number() over (partition by mib.o_datalocation,mib.job_name
+                                    order by mib.upddate desc,mib.credate desc,mib.batchid desc) as rn
+          from semarchy_repository.mta_integ_batch mib
+          left join semarchy_repository.mta_data_location mdl on mdl."uuid"=mib.o_datalocation
+        ) x where rn=1 and status in ('FAILED','ERROR','SUSPENDED') order by upddate desc;
+        """;
+
+    private static final String SQL_ACTIVE_NOTIF_ERRORS = """
+        select notif_name,execution_status,event_ts,error_message from (
+          select dn."name" as notif_name,dnl.execution_status,
+                 coalesce(dnl."timestamp",dnl.upddate,dnl.credate) as event_ts,
+                 left(coalesce(dnl.error_message,''),400) as error_message,
+                 row_number() over (partition by dn."name"
+                    order by coalesce(dnl."timestamp",dnl.upddate,dnl.credate) desc,
+                             dnl.upddate desc,dnl.credate desc,dnl.uuid desc) as rn
+          from semarchy_repository.mta_data_notif_log dnl
+          join semarchy_repository.mta_data_notif dn on dn."uuid"=dnl.r_datanotif
+        ) x where rn=1 and execution_status in ('FAILED','ERROR','SUSPENDED')
+        order by event_ts desc;
+        """;
+
+    /** Jobs RUNNING or PENDING for too long, measured from their start (not their last update). */
+    private static String sqlJobsStuckOverXMin(int minutes) {
+        return """
+            select
+              coalesce(mdl."name",'(unknown)') as datalocation,
+              mib.job_name,
+              mib.status,
+              coalesce(mib.job_start_date, mib.credate) as started_at,
+              now() - coalesce(mib.job_start_date, mib.credate) as running_since,
+              mib.cur_task_name,
+              mib.batchid
+            from semarchy_repository.mta_integ_batch mib
+            left join semarchy_repository.mta_data_location mdl
+              on mdl."uuid" = mib.o_datalocation
+            where mib.status in ('RUNNING','PENDING')
+              and coalesce(mib.job_start_date, mib.credate) < now() - (%d * interval '1 minute')
+            order by 4 asc;
+            """.formatted(minutes);
+    }
+
+    private static String sqlEngineProbablyStoppedOverXHours(int hours) {
+        return """
+            select max(upddate) as last_batch_execution,
+                   now() - max(upddate) as age,
+                   case when max(upddate) is null then 'NO_BATCH_FOUND'
+                        else 'ENGINE_PROBABLY_STOPPED' end as engine_status
+            from semarchy_repository.mta_integ_batch
+            having max(upddate) is null
+                or max(upddate) < now() - (%d * interval '1 hour');
+            """.formatted(hours);
+    }
+
+    // ---------- 04) Technical tables, last 24 hours ----------
     private static final String SQL_JOBS_STATUS_COUNTS_24H = """
         select
           coalesce(mib.status,'(null)') as status,
@@ -58,95 +298,6 @@ public class MorningCheckFunction {
         order by mdl."name", nb desc;
         """;
 
-    private static final String SQL_JOBS_LAST_GLOBAL = """
-        select
-          mdl."name" as datalocation,
-          mib.upddate,
-          mib.status,
-          mib.job_name,
-          mib.batchid,
-          left(coalesce(mib.job_message,''),400) as job_message
-        from semarchy_repository.mta_integ_batch mib
-        join semarchy_repository.mta_data_location mdl
-          on mdl."uuid" = mib.o_datalocation
-        order by mib.upddate desc
-        limit 1;
-        """;
-
-    private static final String SQL_JOBS_LAST_PER_DATALOC = """
-        select *
-        from (
-          select
-            mdl."name" as datalocation,
-            mib.upddate,
-            mib.status,
-            mib.job_name,
-            mib.batchid,
-            left(coalesce(mib.job_message,''),200) as job_message,
-            row_number() over (partition by mdl."name" order by mib.upddate desc) as rn
-          from semarchy_repository.mta_integ_batch mib
-          join semarchy_repository.mta_data_location mdl
-            on mdl."uuid" = mib.o_datalocation
-        ) x
-        where x.rn = 1
-        order by x.upddate desc;
-        """;
-
-    // Thresholds (minutes/hours) can be configured via App Settings if you want
-    private static final int ENGINE_STOPPED_HOURS = Integer.parseInt(getenv("ENGINE_STOPPED_HOURS", "8"));
-
-    private static String sqlEngineProbablyStoppedOverXHours(int hours) {
-        return """
-            select max(upddate) as last_batch_execution,
-                   now() - max(upddate) as age,
-                   case when max(upddate) is null then 'NO_BATCH_FOUND'
-                        else 'ENGINE_PROBABLY_STOPPED' end as engine_status
-            from semarchy_repository.mta_integ_batch
-            having max(upddate) is null
-                or max(upddate) < now() - (%d * interval '1 hour');
-            """.formatted(hours);
-    }
-
-    private static final int STUCK_MINUTES = Integer.parseInt(getenv("STUCK_MINUTES", "60"));
-    private static final int BLOCKED_HOURS = Integer.parseInt(getenv("BLOCKED_HOURS", "24"));
-
-    private static String sqlJobsRunningPendingOverXMin(int minutes) {
-        return """
-            select
-              mdl."name" as datalocation,
-              mib.job_name,
-              mib.status,
-              mib.upddate,
-              now() - mib.upddate as running_since,
-              mib.batchid
-            from semarchy_repository.mta_integ_batch mib
-            join semarchy_repository.mta_data_location mdl
-              on mdl."uuid" = mib.o_datalocation
-            where mib.status in ('RUNNING','PENDING')
-              and mib.upddate < now() - interval '%d minutes'
-            order by mib.upddate asc;
-            """.formatted(minutes);
-    }
-
-    private static String sqlJobsBlockedNotDoneOverXHours(int hours) {
-        return """
-            select
-              mdl."name" as datalocation,
-              mib.job_name,
-              mib.status,
-              mib.upddate,
-              now() - mib.upddate as age,
-              mib.batchid,
-              left(coalesce(mib.job_message,''),400) as job_message
-            from semarchy_repository.mta_integ_batch mib
-            join semarchy_repository.mta_data_location mdl
-              on mdl."uuid" = mib.o_datalocation
-            where mib.status = 'ERROR'
-              and mib.upddate > now() - interval '%d hours'
-            order by mib.upddate asc;
-            """.formatted(hours);
-    }
-
     private static final String SQL_JOBS_FAILED_DETAILS_24H = """
         select
           mdl."name" as datalocation,
@@ -163,44 +314,6 @@ public class MorningCheckFunction {
         order by mib.upddate desc;
         """;
 
-    // ---------- C) Volume & Activity (Account data location – adapt schema/table if needed) ----------
-    private static final String SQL_GOLDEN_CREATED_24H = """
-        select count(*) as golden_created_24h
-        from semarchy_data_location_account.md_account
-        where b_credate >= now() - interval '24 hours';
-        """;
-
-    private static final String SQL_GOLDEN_UPDATED_24H = """
-        select count(*) as golden_updated_24h
-        from semarchy_data_location_account.md_account
-        where b_upddate >= now() - interval '24 hours';
-        """;
-
-    private static final String SQL_RECORDS_IN_ERROR_24H = """
-        select count(*) as records_in_error_24h
-        from semarchy_data_location_account.sd_account
-        where b_credate >= now() - interval '24 hours'
-          and b_error_status is not null;
-        """;
-
-    private static final String SQL_LOADS_24H = """
-        select count(*) as loads_24h
-        from semarchy_repository.mta_integ_batch
-        where upddate >= now() - interval '24 hours';
-        """;
-
-    // b_pubid is not a business status; preserve this legacy breakdown but cap its email footprint.
-    private static final String SQL_GOLDEN_BY_STATUS = """
-        select
-          b_pubid,
-          count(*) as nb
-        from semarchy_data_location_account.md_account
-        group by b_pubid
-        order by nb desc
-        limit 20;
-        """;
-
-    // ---------- Matching & Survivorship (DU_ACCOUNT + b_matchrule) ----------
     private static final String SQL_MATCH_SUSPECTS_BY_RULE_24H = """
         select
           b_matchrule as match_rule,
@@ -209,71 +322,6 @@ public class MorningCheckFunction {
         where b_credate >= now() - interval '24 hours'
         group by b_matchrule
         order by suspects_24h desc;
-        """;
-
-    // Requires DU_ACCOUNT having b_groupid. If not present in your DU table, remove this query.
-    private static final String SQL_MATCH_GROUPS_BY_RULE_24H = """
-        select
-          b_matchrule as match_rule,
-          count(distinct b_matchscore) as distinct_match_scores,
-          count(*) as suspects
-        from semarchy_data_location_account.du_account
-        where b_credate >= now() - interval '24 hours'
-        group by b_matchrule
-        order by suspects desc;
-        """;
-
-    private static final String SQL_MATCH_SUSPECTS_TOTAL_BY_RULE = """
-        select
-          b_matchrule as match_rule,
-          count(*) as suspects_total
-        from semarchy_data_location_account.du_account
-        group by b_matchrule
-        order by suspects_total desc;
-        """;
-
-    // ---------- Data Notifications (mta_data_notif + mta_data_notif_log) ----------
-    private static final String SQL_NOTIF_LAST_GLOBAL = """
-        select
-          dn."name" as notif_name,
-          dnl.execution_status,
-          coalesce(dnl."timestamp", dnl.upddate, dnl.credate) as event_ts,
-          dnl.attempt_count,
-          dnl.record_count,
-          dnl.message_count,
-          dnl.query_duration,
-          dnl.sending_duration,
-          left(coalesce(dnl.error_message,''),600) as error_message
-        from semarchy_repository.mta_data_notif_log dnl
-        left join semarchy_repository.mta_data_notif dn
-          on dn."uuid" = dnl.r_datanotif
-        order by coalesce(dnl."timestamp", dnl.upddate, dnl.credate) desc
-        limit 1;
-        """;
-
-    private static final String SQL_NOTIF_LAST_PER_NOTIF = """
-        select *
-        from (
-          select
-            dn."name" as notif_name,
-            dnl.execution_status,
-            coalesce(dnl."timestamp", dnl.upddate, dnl.credate) as event_ts,
-            dnl.attempt_count,
-            dnl.record_count,
-            dnl.message_count,
-            dnl.query_duration,
-            dnl.sending_duration,
-            left(coalesce(dnl.error_message,''),400) as error_message,
-            row_number() over (
-              partition by dn."uuid"
-              order by coalesce(dnl."timestamp", dnl.upddate, dnl.credate) desc
-            ) as rn
-          from semarchy_repository.mta_data_notif dn
-          left join semarchy_repository.mta_data_notif_log dnl
-            on dnl.r_datanotif = dn."uuid"
-        ) x
-        where rn = 1
-        order by event_ts desc nulls last;
         """;
 
     private static final String SQL_NOTIF_STATUS_COUNTS_24H = """
@@ -306,151 +354,85 @@ public class MorningCheckFunction {
         order by event_ts desc;
         """;
 
-
-
-    // Rolling 24-hour snapshot. Counts represent activity/events, not necessarily active incidents.
-    private static final String SQL_DAILY_SNAPSHOT = """
-        select
-          (select count(*) from semarchy_data_location_account.md_account
-             where b_credate >= now() - interval '24 hours') as golden_created,
-          (select count(*) from semarchy_data_location_account.md_account
-             where b_upddate >= now() - interval '24 hours') as golden_updated,
-          (select count(*) from semarchy_data_location_account.sd_account
-             where b_credate >= now() - interval '24 hours'
-               and b_error_status is not null) as rejected,
-          (select count(*) from semarchy_data_location_account.du_account
-             where b_credate >= now() - interval '24 hours') as suspects,
-          (select count(*) from semarchy_repository.mta_integ_batch
-             where upddate >= now() - interval '24 hours'
-               and status in ('FAILED','ERROR','SUSPENDED')) as job_errors,
-          (select count(*) from semarchy_repository.mta_integ_batch
-             where upddate >= now() - interval '24 hours') as job_total,
-          (select count(*) from semarchy_repository.mta_data_notif_log
-             where coalesce("timestamp",upddate,credate) >= now() - interval '24 hours'
-               and execution_status in ('FAILED','ERROR','SUSPENDED')) as notif_errors,
-          (select count(*) from semarchy_repository.mta_data_notif_log
-             where coalesce("timestamp",upddate,credate) >= now() - interval '24 hours') as notif_total;
-        """;
-
-    // One query for the last 30 completed calendar days; the last 7 form the weekly dashboard.
-    // Rejection and matching KPIs are proxies (SD_ACCOUNT errors and DU_ACCOUNT suspects).
-    private static final String SQL_DAILY_TREND_30D = """
-        with days as (
-          select generate_series(
-              (current_date - 30)::timestamp,
-              (current_date - 1)::timestamp,
-              interval '1 day'
-          )::date as day
-        ),
-        gc as (
-          select b_credate::date as day, count(*) as nb
-          from semarchy_data_location_account.md_account
-          where b_credate >= current_date - 30 and b_credate < current_date
-          group by 1
-        ),
-        gu as (
-          select b_upddate::date as day, count(*) as nb
-          from semarchy_data_location_account.md_account
-          where b_upddate >= current_date - 30 and b_upddate < current_date
-          group by 1
-        ),
-        rej as (
-          select b_credate::date as day, count(*) as nb
-          from semarchy_data_location_account.sd_account
-          where b_credate >= current_date - 30 and b_credate < current_date
-            and b_error_status is not null
-          group by 1
-        ),
-        matching as (
-          select b_credate::date as day, count(*) as nb
-          from semarchy_data_location_account.du_account
-          where b_credate >= current_date - 30 and b_credate < current_date
-          group by 1
-        ),
-        jobs as (
-          select upddate::date as day,
-                 count(*) as total,
-                 count(*) filter (where status in ('FAILED','ERROR','SUSPENDED')) as errors
-          from semarchy_repository.mta_integ_batch
-          where upddate >= current_date - 30 and upddate < current_date
-          group by 1
-        ),
-        notifs as (
-          select coalesce("timestamp",upddate,credate)::date as day,
-                 count(*) as total,
-                 count(*) filter (
-                    where execution_status in ('FAILED','ERROR','SUSPENDED')
-                 ) as errors
-          from semarchy_repository.mta_data_notif_log
-          where coalesce("timestamp",upddate,credate) >= current_date - 30
-            and coalesce("timestamp",upddate,credate) < current_date
-          group by 1
-        )
-        select d.day,
-               coalesce(gc.nb,0) as golden_created,
-               coalesce(gu.nb,0) as golden_updated,
-               coalesce(rej.nb,0) as rejected,
-               coalesce(matching.nb,0) as suspects,
-               coalesce(jobs.errors,0) as job_errors,
-               coalesce(jobs.total,0) as job_total,
-               coalesce(notifs.errors,0) as notif_errors,
-               coalesce(notifs.total,0) as notif_total
-        from days d
-        left join gc       on gc.day = d.day
-        left join gu       on gu.day = d.day
-        left join rej      on rej.day = d.day
-        left join matching on matching.day = d.day
-        left join jobs     on jobs.day = d.day
-        left join notifs   on notifs.day = d.day
-        order by d.day;
-        """;
-    // Active issues: latest state per job and location / notification UUID.
-    private static final String SQL_ACTIVE_JOB_ERRORS = """
-        select datalocation,job_name,status,upddate,batchid,job_message from (
-          select coalesce(mdl."name",'(unknown)') as datalocation,mib.job_name,mib.status,
-                 mib.upddate,mib.batchid,left(coalesce(mib.job_message,''),400) as job_message,
-                 row_number() over (partition by mib.o_datalocation,mib.job_name
-                                    order by mib.upddate desc,mib.credate desc,mib.batchid desc) as rn
+    // ---------- 05) Current state ----------
+    private static final String SQL_JOBS_LAST_PER_DATALOC = """
+        select datalocation, upddate, status, job_name, batchid, job_message
+        from (
+          select
+            mdl."name" as datalocation,
+            mib.upddate,
+            mib.status,
+            mib.job_name,
+            mib.batchid,
+            left(coalesce(mib.job_message,''),200) as job_message,
+            row_number() over (partition by mdl."name" order by mib.upddate desc) as rn
           from semarchy_repository.mta_integ_batch mib
-          left join semarchy_repository.mta_data_location mdl on mdl."uuid"=mib.o_datalocation
-        ) x where rn=1 and status in ('FAILED','ERROR','SUSPENDED') order by upddate desc;
+          join semarchy_repository.mta_data_location mdl
+            on mdl."uuid" = mib.o_datalocation
+        ) x
+        where x.rn = 1
+        order by x.upddate desc;
         """;
 
-    private static final String SQL_ACTIVE_NOTIF_ERRORS = """
-        select notif_name,execution_status,event_ts,error_message from (
-          select dn."name" as notif_name,dnl.execution_status,
-                 coalesce(dnl."timestamp",dnl.upddate,dnl.credate) as event_ts,
-                 left(coalesce(dnl.error_message,''),400) as error_message,
-                 row_number() over (partition by dn."name"
-                    order by coalesce(dnl."timestamp",dnl.upddate,dnl.credate) desc,
-                             dnl.upddate desc,dnl.credate desc,dnl.uuid desc) as rn
-          from semarchy_repository.mta_data_notif_log dnl
-          join semarchy_repository.mta_data_notif dn on dn."uuid"=dnl.r_datanotif
-        ) x where rn=1 and execution_status in ('FAILED','ERROR','SUSPENDED')
-        order by event_ts desc;
+    private static final String SQL_NOTIF_LAST_PER_NOTIF = """
+        select notif_name, execution_status, event_ts, attempt_count, record_count,
+               message_count, query_duration, sending_duration, error_message
+        from (
+          select
+            dn."name" as notif_name,
+            dnl.execution_status,
+            coalesce(dnl."timestamp", dnl.upddate, dnl.credate) as event_ts,
+            dnl.attempt_count,
+            dnl.record_count,
+            dnl.message_count,
+            dnl.query_duration,
+            dnl.sending_duration,
+            left(coalesce(dnl.error_message,''),400) as error_message,
+            row_number() over (
+              partition by dn."uuid"
+              order by coalesce(dnl."timestamp", dnl.upddate, dnl.credate) desc
+            ) as rn
+          from semarchy_repository.mta_data_notif dn
+          left join semarchy_repository.mta_data_notif_log dnl
+            on dnl.r_datanotif = dn."uuid"
+        ) x
+        where rn = 1
+        order by event_ts desc nulls last;
         """;
 
+    private static final String SQL_MATCH_SUSPECTS_TOTAL_BY_RULE = """
+        select
+          b_matchrule as match_rule,
+          count(*) as suspects_total
+        from semarchy_data_location_account.du_account
+        group by b_matchrule
+        order by suspects_total desc;
+        """;
 
-    private static final int DETAIL_MAX_ROWS =
-            Integer.parseInt(getenv("DETAIL_MAX_ROWS", "30"));
-
+    // ---------- Formatting ----------
     private static final Locale FR = Locale.FRANCE;
     private static final DateTimeFormatter DATE_TIME_FORMAT =
-            DateTimeFormatter.ofPattern("dd MMMM yyyy 'à' HH:mm", FR);
+            DateTimeFormatter.ofPattern("EEEE dd MMMM yyyy 'à' HH:mm", FR);
     private static final DateTimeFormatter SHORT_DAY_FORMAT =
             DateTimeFormatter.ofPattern("EEE dd", FR);
     private static final DateTimeFormatter SHORT_DATE_FORMAT =
             DateTimeFormatter.ofPattern("dd/MM", FR);
 
+    private static final String BG = "#EEF2F8";
     private static final String NAVY = "#142440";
     private static final String TEXT = "#1B2B46";
     private static final String MUTED = "#75839B";
+    private static final String GRID = "#E7ECF3";
+    private static final String AXIS = "#C5CFDC";
     private static final String BLUE = "#4B7CF5";
     private static final String TEAL = "#10B6A4";
     private static final String AMBER = "#E7A23B";
     private static final String PURPLE = "#9672E8";
     private static final String CORAL = "#EE6A69";
     private static final String PINK = "#E66CA4";
+    private static final String GREEN = "#15816F";
+    private static final String SKY = "#2D9CDB";
+    private static final String INDIGO = "#5B5BD6";
 
     /** A timer trigger runs daily at 07:30 UTC; the weekend test uses Europe/Paris. */
     @FunctionName("MorningCheckSemarchy")
@@ -487,93 +469,27 @@ public class MorningCheckFunction {
                     + "?sslmode=require";
             logDnsResolution(log, dbHost);
 
-            // 1) The snapshot covers the last rolling 24 hours.
-            List<Map<String, Object>> dailyRows =
-                    DbUtil.query(jdbcUrl, dbUser, dbPass, SQL_DAILY_SNAPSHOT);
-            if (!hasRows(dailyRows)) {
-                throw new IllegalStateException("SQL_DAILY_SNAPSHOT did not return a row");
-            }
-            Map<String, Object> daily = dailyRows.get(0);
-
-            // 2) The 7-day and 30-day dashboards use a single SQL scan for 30 full days.
-            List<Map<String, Object>> trend30 =
-                    DbUtil.query(jdbcUrl, dbUser, dbPass, SQL_DAILY_TREND_30D);
-            if (trend30 == null || trend30.size() != 30) {
-                throw new IllegalStateException("Expected 30 rows in SQL_DAILY_TREND_30D, got "
-                        + (trend30 == null ? "null" : trend30.size()));
+            Report report;
+            // One connection for the whole run instead of one per query.
+            try (Connection conn = DbUtil.open(jdbcUrl, dbUser, dbPass,
+                    APPLICATION_NAME, STATEMENT_TIMEOUT_SECONDS)) {
+                report = loadReport(conn);
             }
 
-            List<Map<String, Object>> activeJobs =
-                    DbUtil.query(jdbcUrl, dbUser, dbPass, SQL_ACTIVE_JOB_ERRORS);
-            List<Map<String, Object>> activeNotifs =
-                    DbUtil.query(jdbcUrl, dbUser, dbPass, SQL_ACTIVE_NOTIF_ERRORS);
-            List<Map<String, Object>> engineStopped =
-                    DbUtil.query(jdbcUrl, dbUser, dbPass,
-                            sqlEngineProbablyStoppedOverXHours(ENGINE_STOPPED_HOURS));
-
-            // 3) Existing 24-hour technical tables, retained below the charts.
-            Map<String, List<Map<String, Object>>> details24h = new LinkedHashMap<>();
-            details24h.put("Jobs · Statuts sur 24 h",
-                    DbUtil.query(jdbcUrl, dbUser, dbPass, SQL_JOBS_STATUS_COUNTS_24H));
-            details24h.put("Jobs · Statuts par DataLocation sur 24 h",
-                    DbUtil.query(jdbcUrl, dbUser, dbPass, SQL_JOBS_STATUS_BY_DATALOC_24H));
-            details24h.put("Jobs · Historique des erreurs sur 24 h",
-                    DbUtil.query(jdbcUrl, dbUser, dbPass, SQL_JOBS_FAILED_DETAILS_24H));
-            details24h.put("Jobs · Erreurs récentes (fenêtre " + BLOCKED_HOURS + " h)",
-                    DbUtil.query(jdbcUrl, dbUser, dbPass,
-                            sqlJobsBlockedNotDoneOverXHours(BLOCKED_HOURS)));
-            details24h.put("Golden · Créations sur les 24 dernières heures",
-                    DbUtil.query(jdbcUrl, dbUser, dbPass, SQL_GOLDEN_CREATED_24H));
-            details24h.put("Golden · Mises à jour sur les 24 dernières heures",
-                    DbUtil.query(jdbcUrl, dbUser, dbPass, SQL_GOLDEN_UPDATED_24H));
-            details24h.put("Données · Rejets SD_ACCOUNT sur 24 h",
-                    DbUtil.query(jdbcUrl, dbUser, dbPass, SQL_RECORDS_IN_ERROR_24H));
-            details24h.put("Intégration · Nombre de batches sur 24 h",
-                    DbUtil.query(jdbcUrl, dbUser, dbPass, SQL_LOADS_24H));
-            details24h.put("Matching · Suspects par règle sur 24 h",
-                    DbUtil.query(jdbcUrl, dbUser, dbPass, SQL_MATCH_SUSPECTS_BY_RULE_24H));
-            details24h.put("Matching · Scores de matching distincts par règle (24 h)",
-                    DbUtil.query(jdbcUrl, dbUser, dbPass, SQL_MATCH_GROUPS_BY_RULE_24H));
-            details24h.put("Notifications · Statuts sur 24 h",
-                    DbUtil.query(jdbcUrl, dbUser, dbPass, SQL_NOTIF_STATUS_COUNTS_24H));
-            details24h.put("Notifications · Historique des erreurs sur 24 h",
-                    DbUtil.query(jdbcUrl, dbUser, dbPass, SQL_NOTIF_ERRORS_24H));
-
-            // 4) Latest-state / global technical tables, separate from 24-hour history.
-            Map<String, List<Map<String, Object>>> currentState = new LinkedHashMap<>();
-            currentState.put("Incidents actifs · Jobs (dernier état)", activeJobs);
-            currentState.put("Incidents actifs · Notifications (dernier état)", activeNotifs);
-            currentState.put("Moteur d'exécution · Inactivité de plus de "
-                    + ENGINE_STOPPED_HOURS + " h (à vérifier)", engineStopped);
-            currentState.put("Jobs · RUNNING / PENDING depuis plus de " + STUCK_MINUTES + " min",
-                    DbUtil.query(jdbcUrl, dbUser, dbPass,
-                            sqlJobsRunningPendingOverXMin(STUCK_MINUTES)));
-            currentState.put("Jobs · Dernière exécution globale",
-                    DbUtil.query(jdbcUrl, dbUser, dbPass, SQL_JOBS_LAST_GLOBAL));
-            currentState.put("Jobs · Dernière exécution par DataLocation",
-                    DbUtil.query(jdbcUrl, dbUser, dbPass, SQL_JOBS_LAST_PER_DATALOC));
-            currentState.put("Notifications · Dernière exécution globale",
-                    DbUtil.query(jdbcUrl, dbUser, dbPass, SQL_NOTIF_LAST_GLOBAL));
-            currentState.put("Notifications · Dernière exécution par notification",
-                    DbUtil.query(jdbcUrl, dbUser, dbPass, SQL_NOTIF_LAST_PER_NOTIF));
-            currentState.put("Matching · Suspects par règle (état global)",
-                    DbUtil.query(jdbcUrl, dbUser, dbPass, SQL_MATCH_SUSPECTS_TOTAL_BY_RULE));
-            currentState.put("Golden · Top 20 des valeurs b_pubid (état global)",
-                    DbUtil.query(jdbcUrl, dbUser, dbPass, SQL_GOLDEN_BY_STATUS));
-
-            boolean hasRed = hasRows(activeJobs) || hasRows(activeNotifs) || hasRows(engineStopped);
+            boolean hasRed = report.hasAlert();
             String now = currentTime.format(DATE_TIME_FORMAT);
             String subject = (hasRed ? "[ALERT] " : "[OK] ")
                     + "Morning Check Semarchy xDM - " + envName + " - "
-                    + currentTime.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"));
-            String html = buildHtml(envName, now, daily, trend30, activeJobs, activeNotifs,
-                    engineStopped, details24h, currentState);
+                    + currentTime.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+                    + (hasRed ? " - " + report.incidentCount() + " incident(s)" : "");
+            String html = buildHtml(envName, now, report);
 
             MailUtil.sendHtml(smtpHost, smtpPort, smtpUser, smtpPass,
                     mailFrom, mailTo, subject, html);
-            log.info("MorningCheck OK - email sent; activeJobs=" + safeSize(activeJobs)
-                    + ", activeNotifs=" + safeSize(activeNotifs)
-                    + ", rows30days=" + trend30.size());
+            log.info("MorningCheck OK - email sent; activeJobs=" + safeSize(report.activeJobs())
+                    + ", activeNotifs=" + safeSize(report.activeNotifs())
+                    + ", stuckJobs=" + safeSize(report.stuckJobs())
+                    + ", rowsTrend=" + report.trend().size());
 
         } catch (Exception e) {
             log.severe("MorningCheck FAILED: " + e.getClass().getName() + " - " + e.getMessage());
@@ -591,87 +507,139 @@ public class MorningCheckFunction {
         }
     }
 
-    private static String buildHtml(
-            String env,
-            String now,
+    /** Everything the email needs, loaded once. */
+    record Report(
             Map<String, Object> daily,
-            List<Map<String, Object>> trend30,
+            long suggestedMerges,
+            List<Map<String, Object>> trend,
             List<Map<String, Object>> activeJobs,
             List<Map<String, Object>> activeNotifs,
+            List<Map<String, Object>> stuckJobs,
             List<Map<String, Object>> engineStopped,
             Map<String, List<Map<String, Object>>> details24h,
             Map<String, List<Map<String, Object>>> currentState
     ) {
-        boolean hasAlert = hasRows(activeJobs) || hasRows(activeNotifs) || hasRows(engineStopped);
-        int activeCount = safeSize(activeJobs) + safeSize(activeNotifs);
-        List<Map<String, Object>> trend7 =
-                trend30.subList(Math.max(0, trend30.size() - 7), trend30.size());
-        List<Map<String, Object>> monthBuckets = aggregateToSixFiveDayBuckets(trend30);
+        boolean hasAlert() {
+            return hasRows(activeJobs) || hasRows(activeNotifs)
+                    || hasRows(stuckJobs) || hasRows(engineStopped);
+        }
 
-        StringBuilder h = new StringBuilder(65_536);
+        int incidentCount() {
+            return safeSize(activeJobs) + safeSize(activeNotifs)
+                    + safeSize(stuckJobs) + (hasRows(engineStopped) ? 1 : 0);
+        }
+    }
+
+    private static Report loadReport(Connection conn) throws Exception {
+        List<Map<String, Object>> dailyRows = DbUtil.query(conn, SQL_DAILY_SNAPSHOT);
+        if (!hasRows(dailyRows)) {
+            throw new IllegalStateException("SQL_DAILY_SNAPSHOT did not return a row");
+        }
+
+        List<Map<String, Object>> trend = DbUtil.query(conn, SQL_DAILY_TREND);
+        if (trend == null || trend.size() != TREND_DAYS) {
+            throw new IllegalStateException("Expected " + TREND_DAYS + " rows in SQL_DAILY_TREND, got "
+                    + (trend == null ? "null" : trend.size()));
+        }
+
+        List<Map<String, Object>> activeJobs = DbUtil.query(conn, SQL_ACTIVE_JOB_ERRORS);
+        List<Map<String, Object>> activeNotifs = DbUtil.query(conn, SQL_ACTIVE_NOTIF_ERRORS);
+        List<Map<String, Object>> stuckJobs = DbUtil.query(conn, sqlJobsStuckOverXMin(STUCK_MINUTES));
+        List<Map<String, Object>> engineStopped =
+                DbUtil.query(conn, sqlEngineProbablyStoppedOverXHours(ENGINE_STOPPED_HOURS));
+
+        Map<String, List<Map<String, Object>>> details24h = new LinkedHashMap<>();
+        details24h.put("Jobs · Statuts sur 24 h", DbUtil.query(conn, SQL_JOBS_STATUS_COUNTS_24H));
+        details24h.put("Jobs · Statuts par DataLocation sur 24 h",
+                DbUtil.query(conn, SQL_JOBS_STATUS_BY_DATALOC_24H));
+        details24h.put("Jobs · Historique des erreurs sur 24 h",
+                DbUtil.query(conn, SQL_JOBS_FAILED_DETAILS_24H));
+        details24h.put("Matching · Suspects par règle sur 24 h",
+                DbUtil.query(conn, SQL_MATCH_SUSPECTS_BY_RULE_24H));
+        details24h.put("Notifications · Statuts sur 24 h", DbUtil.query(conn, SQL_NOTIF_STATUS_COUNTS_24H));
+        details24h.put("Notifications · Historique des erreurs sur 24 h",
+                DbUtil.query(conn, SQL_NOTIF_ERRORS_24H));
+
+        Map<String, List<Map<String, Object>>> currentState = new LinkedHashMap<>();
+        currentState.put("Jobs · Dernière exécution par DataLocation",
+                DbUtil.query(conn, SQL_JOBS_LAST_PER_DATALOC));
+        currentState.put("Notifications · Dernière exécution par notification",
+                DbUtil.query(conn, SQL_NOTIF_LAST_PER_NOTIF));
+        currentState.put("Matching · Suspects par règle (état global)",
+                DbUtil.query(conn, SQL_MATCH_SUSPECTS_TOTAL_BY_RULE));
+
+        List<Map<String, Object>> suggestedRows = DbUtil.query(conn, SQL_SUGGESTED_MERGES);
+        long suggestedMerges = hasRows(suggestedRows) ? number(suggestedRows.get(0), "suggested_merges") : 0;
+
+        return new Report(dailyRows.get(0), suggestedMerges, trend, activeJobs, activeNotifs, stuckJobs,
+                engineStopped, details24h, currentState);
+    }
+
+    // =====================================================================================
+    // HTML
+    // =====================================================================================
+
+    static String buildHtml(String env, String now, Report r) {
+        boolean hasAlert = r.hasAlert();
+        List<Map<String, Object>> trend = withMatchRate(r.trend());
+        int n = trend.size();
+        List<Map<String, Object>> week = trend.subList(Math.max(0, n - 7), n);
+        List<Map<String, Object>> weekPrev = trend.subList(Math.max(0, n - 14), Math.max(0, n - 7));
+        List<Map<String, Object>> month = trend.subList(Math.max(0, n - 30), n);
+        List<Map<String, Object>> monthPrev = trend.subList(Math.max(0, n - 60), Math.max(0, n - 30));
+
+        StringBuilder h = new StringBuilder(131_072);
         h.append("<!DOCTYPE html><html lang='fr'><head>")
          .append("<meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1'>")
          .append("<title>ELIS - MDM Morning Pulse</title></head>")
-         .append("<body bgcolor='#F1F5FA' style='margin:0;padding:0;background-color:#F1F5FA;")
-         .append("font-family:Arial,Helvetica,sans-serif;color:").append(TEXT).append(";'>")
+         .append("<body bgcolor='").append(BG).append("' style='margin:0;padding:0;background-color:").append(BG)
+         .append(";font-family:Arial,Helvetica,sans-serif;color:").append(TEXT).append(";'>")
          .append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' ")
-         .append("bgcolor='#F1F5FA' style='border-collapse:collapse;background-color:#F1F5FA;'>")
+         .append("bgcolor='").append(BG).append("' style='border-collapse:collapse;background-color:").append(BG).append(";'>")
          .append("<tr><td align='center' style='padding:28px 12px 38px;'>")
-         .append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='740'")
-         .append(" style='width:100%;max-width:740px;border-collapse:collapse;'>");
+         .append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='760'")
+         .append(" style='width:100%;max-width:760px;border-collapse:collapse;'>");
 
-        // Solid background, no CSS gradients or scripts: stable in Outlook.
-        h.append("<tr><td bgcolor='").append(NAVY)
-         .append("' style='background-color:").append(NAVY)
-         .append(";padding:31px 34px 30px;border-radius:20px;'>")
-         .append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%'>")
-         .append("<tr><td style='font-size:11px;letter-spacing:2px;font-weight:bold;color:#9EB7D6;'>")
-         .append("ELIS &nbsp; / &nbsp; CUSTOMER DATA HUB</td><td align='right'>")
-         .append("<span style='font-size:10px;font-weight:bold;letter-spacing:1px;color:")
-         .append(hasAlert ? "#FFC8C4" : "#A8F0D8").append(";'>")
-         .append(hasAlert ? "&#9679; &nbsp;ATTENTION" : "&#9679; &nbsp;OPERATIONAL")
-         .append("</span></td></tr></table>")
-         .append("<p style='font-size:34px;line-height:39px;letter-spacing:-1px;")
-         .append("font-weight:bold;color:#FFFFFF;margin:26px 0 8px;'>Morning Pulse<span style='color:#5C9AFD;'>.</span></p>")
-         .append("<p style='font-size:13px;line-height:22px;color:#B8C9E2;margin:0;'>")
-         .append("Votre activit&eacute; Semarchy, la qualit&eacute; des donn&eacute;es et la sant&eacute; des flux.")
-         .append("</p>")
-         .append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' ")
-         .append("style='margin-top:23px;'><tr>")
-         .append("<td style='font-size:12px;color:#C9D8EB;'>")
-         .append(escape(env)).append(" &nbsp;&nbsp;&bull;&nbsp;&nbsp; ").append(escape(now))
-         .append(" &nbsp;&nbsp;&bull;&nbsp;&nbsp; ").append(escape(MONITORING_TIMEZONE)).append("</td>")
-         .append("<td align='right' style='font-size:12px;color:#FFFFFF;font-weight:bold;'>")
-         .append(fmt(activeCount)).append(" incident(s) actif(s)")
-         .append(hasRows(engineStopped) ? " &nbsp; / &nbsp; moteur &agrave; v&eacute;rifier" : "")
-         .append("</td></tr></table></td></tr>");
+        h.append("<tr><td>").append(header(env, now, r)).append("</td></tr>");
 
-        h.append("<tr><td style='padding:24px 4px 4px;'>");
-        h.append(sectionHeading("01", "Synthèse journalière", "Les dernières 24 heures glissantes"));
-        h.append(dailyGrid(daily));
+        h.append("<tr><td style='padding:20px 4px 4px;'>");
 
-        h.append(sectionHeading("02", "Activité hebdomadaire", "7 derniers jours calendaires complets"));
-        h.append(chartGrid(trend7, false));
+        if (hasAlert) {
+            h.append(sectionHeading("00", "À traiter maintenant",
+                    "Incidents actifs d'après le dernier état connu", CORAL));
+            h.append(incidentsBlock(r));
+        }
 
-        h.append(sectionHeading("03", "Tendance mensuelle", "30 derniers jours complets · 6 périodes de 5 jours"));
-        h.append(chartGrid(monthBuckets, true));
+        h.append(sectionHeading("01", "Synthèse journalière",
+                "24 dernières heures glissantes · comparées aux 24 heures précédentes", BLUE));
+        h.append(dailyGrid(r.daily(), week, r.suggestedMerges()));
 
-        h.append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' ")
-         .append("style='margin-top:10px;'><tr><td style='font-size:11px;color:").append(MUTED)
-         .append(";line-height:19px;padding:8px 10px;'>")
-         .append("Les graphiques montrent les &eacute;v&eacute;nements historiques par date de la base PostgreSQL. ")
-         .append("Les rejets proviennent de SD_ACCOUNT (b_error_status non nul) et le matching ")
-         .append("repr&eacute;sente des suspects DU_ACCOUNT, pas des fusions confirm&eacute;es.")
-         .append("</td></tr></table>");
+        h.append(sectionHeading("02", "Activité hebdomadaire",
+                "7 derniers jours complets · comparés aux 7 jours précédents", BLUE));
+        h.append(chartGrid(week, weekPrev, "/ jour", "vs sem. préc."));
 
-        h.append(sectionHeading("04", "Statistiques techniques", "Tableaux existants · dernières 24 heures"));
-        h.append(technicalTables(details24h));
+        h.append(sectionHeading("03", "Tendance mensuelle",
+                "30 derniers jours complets en 6 périodes de 5 jours · comparés aux 30 jours précédents", BLUE));
+        h.append(chartGrid(withMatchRate(aggregateToFiveDayBuckets(month)), monthPrev, "/ 5 j", "vs 30 j préc."));
 
-        h.append(sectionHeading("05", "État actuel et diagnostics", "Derniers statuts, jobs en cours et informations globales"));
-        h.append(technicalTables(currentState));
+        h.append(note("Les graphiques comptent des événements par date dans PostgreSQL. Golden records : "
+                + "GD_ACCOUNT. Rejets : lignes SD_ACCOUNT avec b_error_status. Matching : suspects "
+                + "DU_ACCOUNT, pas des fusions confirmées. Rapprochement : nouveau master (MD_ACCOUNT) rattaché "
+                + "à un golden créé avant lui. La barre foncée marque le pic de la période."));
+
+        h.append(sectionHeading("04", "Statistiques techniques", "Dernières 24 heures", BLUE));
+        h.append(technicalTables(r.details24h()));
+
+        h.append(sectionHeading("05", "État actuel et diagnostics",
+                "Derniers statuts et informations globales", BLUE));
+        Map<String, List<Map<String, Object>>> state = new LinkedHashMap<>();
+        state.put("Moteur d'exécution · Inactivité de plus de " + ENGINE_STOPPED_HOURS
+                + " h (à vérifier)", r.engineStopped());
+        state.putAll(r.currentState());
+        h.append(technicalTables(state));
 
         h.append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' ")
-         .append("style='margin-top:28px;'><tr><td style='padding:18px 10px;font-size:11px;")
+         .append("style='margin-top:24px;'><tr><td style='padding:18px 10px;font-size:11px;")
          .append("color:#8793A6;line-height:18px;text-align:center;'>")
          .append("G&eacute;n&eacute;r&eacute; automatiquement par Azure Functions &middot; Java 17 ")
          .append("&middot; ELIS MDM Monitoring<br>")
@@ -682,49 +650,176 @@ public class MorningCheckFunction {
         return h.toString();
     }
 
-    private static String sectionHeading(String number, String title, String subtitle) {
+    private static String header(String env, String now, Report r) {
+        boolean hasAlert = r.hasAlert();
+        StringBuilder h = new StringBuilder();
+        h.append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' ")
+         .append("bgcolor='").append(NAVY).append("' style='background-color:").append(NAVY)
+         .append(";border-radius:20px;border-collapse:separate;'>")
+         .append("<tr><td style='padding:30px 34px 28px;'>")
+         .append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%'>")
+         .append("<tr><td style='font-size:11px;letter-spacing:2px;font-weight:bold;color:#9EB7D6;'>")
+         .append("ELIS &nbsp; / &nbsp; CUSTOMER DATA HUB</td><td align='right'>")
+         .append("<span style='display:inline-block;padding:5px 11px;border-radius:20px;font-size:10px;")
+         .append("font-weight:bold;letter-spacing:1px;background-color:")
+         .append(hasAlert ? "#4A2233" : "#123F45").append(";color:")
+         .append(hasAlert ? "#FFB3AE" : "#8FF0CF").append(";'>")
+         .append(hasAlert ? "&#9679;&nbsp; ATTENTION" : "&#9679;&nbsp; OPERATIONAL")
+         .append("</span></td></tr></table>")
+         .append("<p style='font-size:34px;line-height:39px;letter-spacing:-1px;")
+         .append("font-weight:bold;color:#FFFFFF;margin:22px 0 6px;'>Morning Pulse")
+         .append("<span style='color:#5C9AFD;'>.</span></p>")
+         .append("<p style='font-size:13px;line-height:21px;color:#B8C9E2;margin:0;'>")
+         .append(escape(env)).append(" &nbsp;&bull;&nbsp; ").append(escape(now))
+         .append(" &nbsp;&bull;&nbsp; ").append(escape(MONITORING_TIMEZONE)).append("</p>");
+
+        // Health strip: four status tiles.
+        boolean engineOk = !hasRows(r.engineStopped());
+        h.append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' ")
+         .append("style='margin-top:22px;border-collapse:separate;border-spacing:0;'><tr>")
+         .append(healthTile("Jobs en erreur", fmt(safeSize(r.activeJobs())), !hasRows(r.activeJobs()), true))
+         .append(healthTile("Notifications", fmt(safeSize(r.activeNotifs())), !hasRows(r.activeNotifs()), false))
+         .append(healthTile("Jobs &gt; " + STUCK_MINUTES + " min", fmt(safeSize(r.stuckJobs())),
+                 !hasRows(r.stuckJobs()), false))
+         .append(healthTile("Moteur", engineOk ? "OK" : "&Agrave; v&eacute;rifier", engineOk, false))
+         .append("</tr></table>");
+        h.append("</td></tr></table>");
+        return h.toString();
+    }
+
+    private static String healthTile(String label, String value, boolean ok, boolean first) {
+        return "<td width='25%' valign='top' style='width:25%;padding:0 " + (first ? "6px 0 0" : "6px 0 6px")
+                + ";'><table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' "
+                + "bgcolor='#1E3254' style='background-color:#1E3254;border-radius:12px;'>"
+                + "<tr><td style='padding:11px 13px;border-left:3px solid " + (ok ? TEAL : CORAL)
+                + ";border-radius:12px;'>"
+                + "<div style='font-size:10px;line-height:15px;color:#9EB7D6;'>" + label + "</div>"
+                + "<div style='font-size:19px;line-height:25px;font-weight:bold;color:"
+                + (ok ? "#FFFFFF" : "#FFB3AE") + ";'>" + value + "</div></td></tr></table></td>";
+    }
+
+    private static String sectionHeading(String number, String title, String subtitle, String color) {
         return "<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' "
-                + "style='margin:19px 0 13px;border-collapse:collapse;'><tr>"
-                + "<td width='40' valign='top' style='padding:0 0 0 9px;font-size:13px;"
-                + "font-weight:bold;color:" + BLUE + ";'>" + escape(number) + "</td>"
+                + "style='margin:22px 0 12px;border-collapse:collapse;'><tr>"
+                + "<td width='42' valign='top' style='padding:4px 0 0 8px;font-size:12px;"
+                + "font-weight:bold;color:" + color + ";'>" + escape(number) + "</td>"
                 + "<td><div style='font-size:21px;line-height:26px;color:" + NAVY
                 + ";font-weight:bold;letter-spacing:-.4px;'>" + escape(title) + "</div>"
                 + "<div style='font-size:12px;line-height:20px;color:" + MUTED + ";'>"
                 + escape(subtitle) + "</div></td></tr></table>";
     }
 
+    private static String note(String text) {
+        return "<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' "
+                + "style='margin-top:6px;'><tr><td style='font-size:11px;color:" + MUTED
+                + ";line-height:18px;padding:6px 10px;'>" + escape(text) + "</td></tr></table>";
+    }
+
+    // ---------- 00) Incidents ----------
+
+    private static String incidentsBlock(Report r) {
+        StringBuilder h = new StringBuilder();
+        if (hasRows(r.activeJobs())) {
+            h.append(card("Jobs en erreur (dernier état)", r.activeJobs(), CORAL,
+                    "Semarchy &gt; Application Builder &gt; Management &gt; Moteur d'ex&eacute;cution : "
+                            + "analyser job_message puis relancer le job."));
+        }
+        if (hasRows(r.activeNotifs())) {
+            h.append(card("Notifications en erreur (dernier état)", r.activeNotifs(), PINK,
+                    "Semarchy &gt; Management &gt; Notifications des donn&eacute;es : consulter les "
+                            + "journaux puis traiter les instances suspendues en un lot."));
+        }
+        if (hasRows(r.stuckJobs())) {
+            h.append(card("Jobs RUNNING / PENDING depuis plus de " + STUCK_MINUTES + " min",
+                    r.stuckJobs(), AMBER,
+                    "V&eacute;rifier la t&acirc;che courante (cur_task_name) et les logs avant de "
+                            + "relancer."));
+        }
+        if (hasRows(r.engineStopped())) {
+            h.append(card("Aucun batch depuis plus de " + ENGINE_STOPPED_HOURS + " h",
+                    r.engineStopped(), CORAL,
+                    "V&eacute;rifier l'&eacute;tat du moteur d'ex&eacute;cution et le red&eacute;marrer "
+                            + "si n&eacute;cessaire."));
+        }
+        return h.toString();
+    }
+
+    private static String card(String title, List<Map<String, Object>> rows, String accent, String actionHtml) {
+        return "<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' "
+                + "bgcolor='#FFFFFF' style='background-color:#FFFFFF;border-collapse:separate;"
+                + "border-radius:12px;margin-bottom:12px;'><tr><td style='padding:15px 16px;"
+                + "border-left:4px solid " + accent + ";border-radius:12px;'>"
+                + "<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%'><tr>"
+                + "<td style='font-size:14px;line-height:21px;font-weight:bold;color:" + NAVY + ";'>"
+                + escape(title) + "</td><td align='right'><span style='display:inline-block;"
+                + "padding:2px 9px;border-radius:10px;font-size:11px;font-weight:bold;color:#FFFFFF;"
+                + "background-color:" + accent + ";'>" + fmt(rows.size()) + "</span></td></tr></table>"
+                + "<div style='font-size:11px;line-height:17px;color:" + MUTED + ";margin:4px 0 10px;'>"
+                + "&#8594; " + actionHtml + "</div>"
+                + styledTable(rows) + "</td></tr></table>";
+    }
+
+    // ---------- 01) Daily cards ----------
+
+    /** {label, metric, color, description, polarity}. Polarity "bad": an increase is a degradation. */
+    private static final String[][] DAILY_SPECS = {
+            {"Golden créés", "golden_created", BLUE, "Nouveaux golden records", "neutral"},
+            {"Golden mis à jour", "golden_updated", TEAL, "Golden records modifiés", "neutral"},
+            {"Rejets", "rejected", AMBER, "Lignes SD_ACCOUNT en erreur", "bad"},
+            {"Suspects de matching", "suspects", PURPLE, "Lignes DU_ACCOUNT créées", "bad"},
+            {"Jobs en erreur", "job_errors", CORAL, "Sur " + "%s" + " batches", "bad"},
+            {"Notifications en erreur", "notif_errors", PINK, "Sur " + "%s" + " envois", "bad"},
+            {"Taux de rapprochement", "match_rate_pm", INDIGO,
+                    "%s nouveaux masters rattachés à un golden existant sur %s", "rate"},
+            {"Suggestions de fusion en attente", "suggested_merges", SKY,
+                    "Goldens avec une fusion suggérée à décider", "stock"}
+    };
+
     /** Exactly two borderless columns and three rows. */
-    private static String dailyGrid(Map<String, Object> d) {
-        String[][] specs = {
-                {"Golden créés", "golden_created", BLUE, "Nouveaux golden records"},
-                {"Golden mis à jour", "golden_updated", TEAL, "Golden records modifiés"},
-                {"Rejets", "rejected", AMBER, "Lignes SD_ACCOUNT en erreur"},
-                {"Suspects de matching", "suspects", PURPLE, "Lignes DU_ACCOUNT créées"},
-                {"Jobs en erreur", "job_errors", CORAL, "Événements historiques sur 24 h"},
-                {"Notifications en erreur", "notif_errors", PINK, "Événements historiques sur 24 h"}
-        };
+    private static String dailyGrid(Map<String, Object> d, List<Map<String, Object>> week,
+                                    long suggestedMerges) {
         StringBuilder h = new StringBuilder();
         h.append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' ")
          .append("style='border-collapse:collapse;'>");
-        for (int row = 0; row < 3; row++) {
+        for (int row = 0; row < DAILY_SPECS.length / 2; row++) {
             h.append("<tr>");
             for (int col = 0; col < 2; col++) {
-                String[] s = specs[row * 2 + col];
+                String[] s = DAILY_SPECS[row * 2 + col];
+                boolean rate = "rate".equals(s[4]);
+                boolean stock = "stock".equals(s[4]);
+                long value = rate ? ratePerMille(number(d, "masters_attached"), number(d, "masters_new"))
+                        : stock ? suggestedMerges : number(d, s[1]);
+                long prev = rate ? ratePerMille(number(d, "masters_attached_prev"), number(d, "masters_new_prev"))
+                        : number(d, s[1] + "_prev");
+                String description = s[3];
+                if (s[1].equals("job_errors")) description = s[3].formatted(fmt(number(d, "job_total")));
+                if (s[1].equals("notif_errors")) description = s[3].formatted(fmt(number(d, "notif_total")));
+                if (rate) description = s[3].formatted(fmt(number(d, "masters_attached")),
+                        fmt(number(d, "masters_new")));
                 h.append("<td width='50%' valign='top' style='width:50%;padding:6px;'>")
                  .append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' ")
                  .append("width='100%' bgcolor='#FFFFFF' style='background-color:#FFFFFF;")
-                 .append("border-collapse:collapse;border-radius:13px;'>")
-                 .append("<tr><td style='padding:19px 21px 20px;'>")
+                 .append("border-collapse:separate;border-radius:13px;'>")
+                 .append("<tr><td style='padding:17px 19px 16px;'>")
                  .append("<div style='color:").append(MUTED)
                  .append(";font-size:12px;font-weight:bold;line-height:18px;'>")
                  .append("<span style='color:").append(s[2]).append(";'>&#9679;</span> &nbsp;")
                  .append(escape(s[0])).append("</div>")
+                 .append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%'>")
+                 .append("<tr><td valign='bottom'>")
                  .append("<div style='color:").append(TEXT)
-                 .append(";font-size:29px;font-weight:bold;line-height:39px;margin-top:5px;'>")
-                 .append(fmt(number(d, s[1]))).append("</div>")
+                 .append(";font-size:29px;font-weight:bold;line-height:38px;margin-top:4px;'>")
+                 .append(rate ? fmtRate(value) : fmt(value)).append("</div></td>")
+                 .append("<td align='right' valign='bottom' style='padding-bottom:6px;'>")
+                 .append(stock ? "" : sparkline(week, s[1], s[2])).append("</td></tr></table>")
+                 .append("<div style='margin-top:4px;'>")
+                 .append(stock ? stockPill()
+                         : rate ? deltaPoints(value, prev, "vs 24 h préc. (" + fmtRate(prev) + ")")
+                         : deltaPill(value, prev, "bad".equals(s[4]), "vs 24 h préc. (" + fmt(prev) + ")"))
+                 .append("</div>")
                  .append("<div style='color:").append(MUTED)
-                 .append(";font-size:11px;line-height:17px;'>")
-                 .append(escape(s[3])).append("</div></td></tr></table></td>");
+                 .append(";font-size:11px;line-height:17px;margin-top:6px;'>")
+                 .append(escape(description)).append("</div></td></tr></table></td>");
             }
             h.append("</tr>");
         }
@@ -732,35 +827,119 @@ public class MorningCheckFunction {
         return h.toString();
     }
 
+    /** Seven tiny bars (last 7 full days); the last day is drawn in full colour. */
+    private static String sparkline(List<Map<String, Object>> week, String metric, String color) {
+        final int maxH = 26;
+        long max = 0;
+        for (Map<String, Object> p : week) max = Math.max(max, number(p, metric));
+        StringBuilder h = new StringBuilder();
+        h.append("<table role='presentation' border='0' cellpadding='0' cellspacing='0'><tr>");
+        for (int i = 0; i < week.size(); i++) {
+            long v = number(week.get(i), metric);
+            int bar = max <= 0 ? 0 : (int) Math.round(v * (double) maxH / max);
+            if (v > 0) bar = Math.max(bar, 2);
+            String c = i == week.size() - 1 ? color : blend(color, 0.55);
+            h.append("<td valign='bottom' height='").append(maxH).append("' style='height:")
+             .append(maxH).append("px;padding:0 1px;'>");
+            if (bar > 0) {
+                h.append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='6'>")
+                 .append("<tr><td height='").append(bar).append("' bgcolor='").append(c)
+                 .append("' style='height:").append(bar).append("px;width:6px;background-color:").append(c)
+                 .append(";font-size:0;line-height:0;'>&nbsp;</td></tr></table>");
+            }
+            h.append("</td>");
+        }
+        h.append("</tr><tr><td colspan='").append(Math.max(1, week.size()))
+         .append("' align='center' style='font-size:9px;line-height:12px;color:").append(MUTED)
+         .append(";padding-top:2px;'>7 j</td></tr></table>");
+        return h.toString();
+    }
+
+    /** ▲ / ▼ pill. For "bad" metrics an increase is red; for neutral ones it stays blue. */
+    private static String deltaPill(long current, long previous, boolean upIsBad, String suffix) {
+        String arrow;
+        String text;
+        int direction;
+        if (previous == 0 && current == 0) {
+            arrow = "=";
+            text = "stable";
+            direction = 0;
+        } else if (previous == 0) {
+            arrow = "&#9650;";
+            text = "nouveau";
+            direction = 1;
+        } else {
+            double pct = (current - previous) * 100.0 / previous;
+            direction = Math.abs(pct) < 1 ? 0 : (pct > 0 ? 1 : -1);
+            arrow = direction > 0 ? "&#9650;" : direction < 0 ? "&#9660;" : "=";
+            text = direction == 0 ? "stable"
+                    : (pct > 0 ? "+" : "&minus;") + fmtPct(Math.abs(pct)) + " %";
+        }
+        String fg;
+        String bg;
+        if (direction == 0) {
+            fg = MUTED;
+            bg = "#EEF1F6";
+        } else if (!upIsBad) {
+            fg = "#3159C9";
+            bg = "#E8EFFE";
+        } else if (direction > 0) {
+            fg = "#C2403F";
+            bg = "#FDECEC";
+        } else {
+            fg = GREEN;
+            bg = "#E3F6F1";
+        }
+        return "<span style='display:inline-block;padding:2px 8px;border-radius:10px;font-size:10px;"
+                + "line-height:16px;font-weight:bold;color:" + fg + ";background-color:" + bg + ";'>"
+                + arrow + " " + text + "</span><span style='font-size:10px;color:" + MUTED + ";'>&nbsp; "
+                + escape(suffix) + "</span>";
+    }
+
+    // ---------- 02/03) Charts ----------
+
     private record ChartSpec(String title, String subtitle, String[] metrics,
-                             String[] names, String[] colors) {}
+                             String[] names, String[] colors, boolean upIsBad, boolean rate,
+                             String totalMetric) {
+        ChartSpec(String title, String subtitle, String[] metrics,
+                  String[] names, String[] colors, boolean upIsBad) {
+            this(title, subtitle, metrics, names, colors, upIsBad, false, null);
+        }
+    }
 
     private static final ChartSpec[] CHART_SPECS = {
             new ChartSpec("Golden Records", "Créations et mises à jour",
                     new String[]{"golden_created", "golden_updated"},
-                    new String[]{"Créations", "Mises à jour"}, new String[]{BLUE, TEAL}),
+                    new String[]{"Créations", "Mises à jour"}, new String[]{BLUE, TEAL}, false),
             new ChartSpec("Rejets", "Lignes SD_ACCOUNT en erreur",
-                    new String[]{"rejected"}, new String[]{"Rejets"}, new String[]{AMBER}),
+                    new String[]{"rejected"}, new String[]{"Rejets"}, new String[]{AMBER}, true),
             new ChartSpec("Matching", "Suspects de dédoublonnage",
-                    new String[]{"suspects"}, new String[]{"Suspects"}, new String[]{PURPLE}),
-            new ChartSpec("Erreurs jobs", "Événements en erreur",
-                    new String[]{"job_errors"}, new String[]{"Anomalies"}, new String[]{CORAL}),
-            new ChartSpec("Erreurs notifications", "Événements en erreur",
-                    new String[]{"notif_errors"}, new String[]{"Anomalies"}, new String[]{PINK}),
+                    new String[]{"suspects"}, new String[]{"Suspects"}, new String[]{PURPLE}, true),
+            new ChartSpec("Erreurs jobs", "Batches FAILED / ERROR / SUSPENDED",
+                    new String[]{"job_errors"}, new String[]{"Erreurs"}, new String[]{CORAL}, true),
+            new ChartSpec("Erreurs notifications", "Envois FAILED / ERROR / SUSPENDED",
+                    new String[]{"notif_errors"}, new String[]{"Erreurs"}, new String[]{PINK}, true),
             new ChartSpec("Activité jobs", "Nombre de batches",
-                    new String[]{"job_total"}, new String[]{"Batches"}, new String[]{BLUE})
+                    new String[]{"job_total"}, new String[]{"Batches"}, new String[]{BLUE}, false),
+            new ChartSpec("Rapprochements", "Masters rapprochés (total) parmi les nouveaux masters",
+                    new String[]{"masters_new", "masters_attached"},
+                    new String[]{"Nouveaux masters", "Rapprochés"}, new String[]{SKY, INDIGO},
+                    false, false, "masters_attached"),
+            new ChartSpec("Taux de rapprochement", "Part des nouveaux masters rapprochés",
+                    new String[]{"match_rate_pm"}, new String[]{"Taux"}, new String[]{INDIGO}, false, true, null)
     };
 
-    /** Exactly two columns by three rows, Outlook-friendly table bars, no chart borders. */
-    private static String chartGrid(List<Map<String, Object>> data, boolean monthly) {
+    /** Exactly two columns by three rows. */
+    private static String chartGrid(List<Map<String, Object>> points, List<Map<String, Object>> previous,
+                                    String perUnit, String compareLabel) {
         StringBuilder h = new StringBuilder();
         h.append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' ")
          .append("style='border-collapse:collapse;'>");
-        for (int row = 0; row < 3; row++) {
+        for (int row = 0; row < CHART_SPECS.length / 2; row++) {
             h.append("<tr>");
             for (int col = 0; col < 2; col++) {
                 h.append("<td width='50%' valign='top' style='width:50%;padding:6px;'>")
-                 .append(chartTile(CHART_SPECS[row * 2 + col], data, monthly))
+                 .append(chartTile(CHART_SPECS[row * 2 + col], points, previous, perUnit, compareLabel))
                  .append("</td>");
             }
             h.append("</tr>");
@@ -769,66 +948,186 @@ public class MorningCheckFunction {
         return h.toString();
     }
 
-    private static String chartTile(ChartSpec spec, List<Map<String, Object>> points,
-                                    boolean monthly) {
-        StringBuilder h = new StringBuilder();
+    private static final int PLOT_HEIGHT = 112;   // height between the baseline and the top gridline
+    private static final int HEADROOM = 14;       // room above the top gridline for the tallest label
+    private static final int LABEL_HEIGHT = 12;
+
+    static String chartTile(ChartSpec spec, List<Map<String, Object>> points,
+                            List<Map<String, Object>> previous, String perUnit, String compareLabel) {
+        int m = spec.metrics().length;
         long total = 0;
-        double max = 0;
-        for (Map<String, Object> row : points) {
-            for (String key : spec.metrics()) {
-                long v = number(row, key);
+        long totalPrev = 0;
+        long max = 0;
+        long[] peakValue = new long[m];
+        int[] peakIndex = new int[m];
+        Arrays.fill(peakIndex, -1);
+        for (int i = 0; i < points.size(); i++) {
+            for (int k = 0; k < m; k++) {
+                long v = number(points.get(i), spec.metrics()[k]);
                 total += v;
                 max = Math.max(max, v);
+                if (v > peakValue[k]) {
+                    peakValue[k] = v;
+                    peakIndex[k] = i;
+                }
             }
         }
-        h.append("<table width='100%' cellpadding='0' cellspacing='0' bgcolor='#FFFFFF' ")
-         .append("style='background:#FFFFFF;border-radius:14px'><tr><td style='padding:18px 17px 15px'>")
-         .append("<table width='100%' cellpadding='0' cellspacing='0'><tr><td valign='top'>")
+        for (Map<String, Object> p : previous) {
+            for (String key : spec.metrics()) totalPrev += number(p, key);
+        }
+        boolean rate = spec.rate();
+        if (spec.totalMetric() != null) {
+            // The headline counts one series only (e.g. masters rapprochés, not new + rapprochés).
+            total = sum(points, spec.totalMetric());
+            totalPrev = sum(previous, spec.totalMetric());
+        }
+        if (rate) {
+            // Overall rate of the period, not the sum of the daily rates.
+            total = ratePerMille(sum(points, "masters_attached"), sum(points, "masters_new"));
+            totalPrev = ratePerMille(sum(previous, "masters_attached"), sum(previous, "masters_new"));
+        }
+        long niceMax = rate ? Math.min(1000, Math.max(100, niceCeil(max))) : niceCeil(max);
+        boolean compact = m > 1;
+
+        StringBuilder h = new StringBuilder();
+        h.append("<table role='presentation' width='100%' cellpadding='0' cellspacing='0' bgcolor='#FFFFFF' ")
+         .append("style='background-color:#FFFFFF;border-radius:14px;border-collapse:separate;'>")
+         .append("<tr><td style='padding:17px 16px 14px;'>")
+         // Title, total and comparison.
+         .append("<table role='presentation' width='100%' cellpadding='0' cellspacing='0'><tr><td valign='top'>")
          .append("<div style='font-size:14px;font-weight:bold;color:").append(NAVY)
          .append(";line-height:20px'>").append(escape(spec.title())).append("</div>")
-         .append("<div style='font-size:10px;color:").append(MUTED).append(";line-height:17px'>")
+         .append("<div style='font-size:10px;color:").append(MUTED).append(";line-height:16px'>")
          .append(escape(spec.subtitle())).append("</div></td>")
-         .append("<td align='right' valign='top' style='font-size:20px;font-weight:bold;color:")
-         .append(TEXT).append(";white-space:nowrap'>").append(fmt(total))
-         .append("</td></tr></table>")
-         .append("<div style='margin:11px 0 4px;font-size:10px'>");
-        for (int i = 0; i < spec.metrics().length; i++) {
-            h.append("<span style='color:").append(spec.colors()[i]).append("'>&#9632;</span> ")
-             .append("<span style='color:").append(MUTED).append("'>")
-             .append(escape(spec.names()[i])).append("</span>&nbsp;&nbsp;");
-        }
-        h.append("</div><table width='100%' cellpadding='0' cellspacing='0' ")
-         .append("style='table-layout:fixed'><tr>");
-        for (Map<String, Object> p : points) {
-            h.append("<td valign='bottom' align='center' height='100' style='height:100px'>")
-             .append("<table cellpadding='0' cellspacing='0' height='100'><tr>");
-            for (int m = 0; m < spec.metrics().length; m++) {
-                long value = number(p, spec.metrics()[m]);
-                int height = value <= 0 ? 0 : Math.max(4, (int) Math.round(value * 94.0 / max));
-                h.append("<td valign='bottom' align='center' height='100' style='padding:0 2px'>");
-                if (height > 0) {
-                    h.append("<table cellpadding='0' cellspacing='0' width='")
-                     .append(spec.metrics().length > 1 ? 11 : 18)
-                     .append("'><tr><td height='").append(height).append("' bgcolor='")
-                     .append(spec.colors()[m]).append("' style='height:").append(height)
-                     .append("px;background:").append(spec.colors()[m])
-                     .append(";font-size:0;line-height:0'>&nbsp;</td></tr></table>");
-                }
-                h.append("</td>");
+         .append("<td align='right' valign='top' style='white-space:nowrap'>")
+         .append("<div style='font-size:20px;line-height:24px;font-weight:bold;color:").append(TEXT).append("'>")
+         .append(rate ? fmtRate(total) : fmt(total)).append("</div></td></tr></table>")
+         .append("<div style='margin:6px 0 2px;'>")
+         .append(rate
+                 ? deltaPoints(total, totalPrev, compareLabel + " (" + fmtRate(totalPrev) + ")")
+                 : deltaPill(total, totalPrev, spec.upIsBad(), compareLabel + " (" + fmt(totalPrev) + ")"))
+         .append("</div>");
+
+        // Legend for multi-series charts.
+        if (m > 1) {
+            h.append("<div style='margin:6px 0 0;font-size:10px'>");
+            for (int k = 0; k < m; k++) {
+                h.append("<span style='color:").append(spec.colors()[k]).append("'>&#9632;</span> ")
+                 .append("<span style='color:").append(MUTED).append("'>")
+                 .append(escape(spec.names()[k])).append("</span>&nbsp;&nbsp;");
             }
-            h.append("</tr></table></td>");
+            h.append("</div>");
         }
-        h.append("</tr><tr>");
-        for (Map<String, Object> p : points) {
-            h.append("<td align='center' style='padding-top:8px;color:").append(MUTED)
-             .append(";font-size:9px;white-space:nowrap'>")
-             .append(escape(chartLabel(p, monthly))).append("</td>");
+
+        // Plot: rows = headroom, upper half, lower half (baseline under it); first column = y axis.
+        int half = PLOT_HEIGHT / 2;
+        int[] rowHeights = {HEADROOM, half, half};
+        h.append("<table role='presentation' width='100%' cellpadding='0' cellspacing='0' ")
+         .append("style='table-layout:fixed;border-collapse:collapse;margin-top:8px;'>");
+        h.append("<col width='30'>");
+        for (int i = 0; i < points.size() * m; i++) h.append("<col>");
+
+        for (int row = 0; row < 3; row++) {
+            String border = row == 0 ? "" : "border-top:1px solid " + GRID + ";";
+            String bottom = row == 2 ? "border-bottom:1px solid " + AXIS + ";" : "";
+            h.append("<tr>");
+            // Y-axis labels sit on the gridlines.
+            h.append("<td valign='top' height='").append(rowHeights[row]).append("' style='height:")
+             .append(rowHeights[row]).append("px;padding:0 4px 0 0;font-size:9px;line-height:10px;color:")
+             .append(MUTED).append(";text-align:right;").append(border).append(bottom).append("'>");
+            if (row == 1) h.append(rate ? fmtRateShort(niceMax) : fmtCompact(niceMax, true));
+            if (row == 2) h.append(rate ? fmtRateShort(niceMax / 2) : fmtCompact(niceMax / 2, true));
+            h.append("</td>");
+
+            for (int i = 0; i < points.size(); i++) {
+                for (int k = 0; k < m; k++) {
+                    long v = number(points.get(i), spec.metrics()[k]);
+                    int bar = niceMax <= 0 || v <= 0 ? 0
+                            : Math.max(2, (int) Math.round(v * (double) PLOT_HEIGHT / niceMax));
+                    boolean peak = i == peakIndex[k] && v > 0;
+                    String color = peak ? spec.colors()[k] : blend(spec.colors()[k], 0.35);
+                    h.append("<td valign='bottom' align='center' height='").append(rowHeights[row])
+                     .append("' style='height:").append(rowHeights[row]).append("px;padding:0;")
+                     .append(border).append(bottom).append("'>")
+                     .append(barSegment(row, bar, half, v,
+                             rate ? fmtRateShort(v) : fmtCompact(v, compact), color, peak, m))
+                     .append("</td>");
+                }
+            }
+            h.append("</tr>");
         }
-        h.append("</tr></table></td></tr></table>");
+
+        // X-axis labels; "0" under the y axis.
+        h.append("<tr><td valign='top' style='padding:3px 4px 0 0;font-size:9px;line-height:10px;color:")
+         .append(MUTED).append(";text-align:right;'>").append(rate ? "0 %" : "0").append("</td>");
+        for (int i = 0; i < points.size(); i++) {
+            boolean isPeak = false;
+            for (int k = 0; k < m; k++) isPeak |= peakIndex[k] == i;
+            h.append("<td colspan='").append(m).append("' align='center' style='padding-top:6px;color:")
+             .append(isPeak ? NAVY : MUTED).append(";font-size:9px;white-space:nowrap;")
+             .append(isPeak ? "font-weight:bold;" : "").append("'>")
+             .append(escape(chartLabel(points.get(i)))).append("</td>");
+        }
+        h.append("</tr></table>");
+
+        // Footer: average (or overall rate) and peak.
+        int mainPeak = peakIndex[m - 1] >= 0 ? peakIndex[m - 1] : peakIndex[0];
+        long peak = peakValue[m - 1] > 0 ? peakValue[m - 1] : peakValue[0];
+        h.append("<div style='margin-top:9px;font-size:10px;line-height:15px;color:").append(MUTED).append(";'>");
+        if (rate) {
+            h.append("Taux global <b style='color:").append(TEXT).append(";'>").append(fmtRate(total))
+             .append("</b> (").append(fmt(sum(points, "masters_attached"))).append(" / ")
+             .append(fmt(sum(points, "masters_new"))).append(")");
+        } else {
+            boolean perSeries = m > 1 && spec.totalMetric() == null;
+            long avg = points.isEmpty() ? 0 : Math.round(total / (double) (points.size() * (perSeries ? m : 1)));
+            h.append("Moy. <b style='color:").append(TEXT).append(";'>").append(fmt(avg)).append("</b> ")
+             .append(escape(perUnit + (perSeries ? " par série" : "")));
+        }
+        if (mainPeak >= 0) {
+            h.append(" &nbsp;&middot;&nbsp; Pic <b style='color:").append(TEXT).append(";'>")
+             .append(escape(chartLabel(points.get(mainPeak)))).append("</b> (")
+             .append(rate ? fmtRate(peak) : fmt(peak)).append(")");
+        }
+        h.append("</div></td></tr></table>");
         return h.toString();
     }
 
-    private static String chartLabel(Map<String, Object> row, boolean monthly) {
+    /**
+     * Content of one plot cell. Row 0 = headroom, row 1 = upper half, row 2 = lower half.
+     * The value label goes right above the bar, or at the bottom of the row above when the
+     * cell holding the top of the bar has no room left for it.
+     */
+    private static String barSegment(int row, int bar, int half, long value, String label,
+                                     String color, boolean peak, int seriesCount) {
+        int fillLower = Math.min(bar, half);
+        int fillUpper = Math.max(0, Math.min(bar - half, half));
+        int fill = row == 2 ? fillLower : row == 1 ? fillUpper : 0;
+
+        // Row whose cell holds the top of the bar (2 = lower, 1 = upper).
+        int topRow = bar > half ? 1 : 2;
+        int freeInTopRow = topRow == 2 ? half - fillLower : half - fillUpper;
+        int labelRow = value <= 0 ? -1 : (freeInTopRow >= LABEL_HEIGHT ? topRow : topRow - 1);
+
+        int barWidth = seriesCount > 1 ? 11 : 20;
+        StringBuilder h = new StringBuilder();
+        if (row == labelRow) {
+            h.append("<div style='font-size:9px;line-height:").append(LABEL_HEIGHT).append("px;height:")
+             .append(LABEL_HEIGHT).append("px;white-space:nowrap;color:").append(peak ? NAVY : MUTED)
+             .append(";").append(peak ? "font-weight:bold;" : "").append("'>")
+             .append(label).append("</div>");
+        }
+        if (fill > 0) {
+            h.append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='")
+             .append(barWidth).append("' align='center'><tr><td height='").append(fill)
+             .append("' bgcolor='").append(color).append("' style='height:").append(fill)
+             .append("px;width:").append(barWidth).append("px;background-color:").append(color)
+             .append(";font-size:0;line-height:0;'>&nbsp;</td></tr></table>");
+        }
+        return h.toString();
+    }
+
+    private static String chartLabel(Map<String, Object> row) {
         Object label = row.get("label");
         if (label != null) return String.valueOf(label);
         Object day = row.get("day");
@@ -842,25 +1141,23 @@ public class MorningCheckFunction {
     }
 
     /** 30 daily values -> 6 chronological five-day buckets for legible vertical bars. */
-    private static List<Map<String, Object>> aggregateToSixFiveDayBuckets(
-            List<Map<String, Object>> trend30) {
+    private static List<Map<String, Object>> aggregateToFiveDayBuckets(List<Map<String, Object>> days) {
         List<Map<String, Object>> out = new ArrayList<>();
         String[] metrics = {"golden_created", "golden_updated", "rejected", "suspects",
-                "job_errors", "job_total", "notif_errors", "notif_total"};
-        for (int start = 0; start < trend30.size(); start += 5) {
-            int end = Math.min(start + 5, trend30.size());
+                "job_errors", "job_total", "notif_errors", "notif_total",
+                "masters_new", "masters_attached"};
+        for (int start = 0; start < days.size(); start += 5) {
+            int end = Math.min(start + 5, days.size());
             Map<String, Object> bucket = new LinkedHashMap<>();
-            String first = String.valueOf(trend30.get(start).get("day"));
-            String last = String.valueOf(trend30.get(end - 1).get("day"));
+            String first = String.valueOf(days.get(start).get("day"));
             try {
                 bucket.put("label", LocalDate.parse(first.substring(0, 10)).format(SHORT_DATE_FORMAT));
             } catch (Exception ignored) {
                 bucket.put("label", first.substring(0, Math.min(5, first.length())));
             }
-            bucket.put("period_end", last);
             for (String metric : metrics) {
                 long sum = 0;
-                for (int i = start; i < end; i++) sum += number(trend30.get(i), metric);
+                for (int i = start; i < end; i++) sum += number(days.get(i), metric);
                 bucket.put(metric, sum);
             }
             out.add(bucket);
@@ -868,27 +1165,48 @@ public class MorningCheckFunction {
         return out;
     }
 
+    /**
+     * Top of the y axis: a round number at or above the maximum, always even so that the
+     * middle gridline is a whole number (small values: next even number; otherwise
+     * 1, 2, 2.5, 5, 7.5 or 10 times a power of ten).
+     */
+    static long niceCeil(long value) {
+        if (value <= 0) return 4;
+        if (value < 10) return value % 2 == 0 ? value : value + 1;
+        double exp = Math.pow(10, Math.floor(Math.log10(value)));
+        double f = value / exp;
+        boolean big = exp >= 100;   // 2.5 and 7.5 only when the middle value stays whole
+        double nice = f <= 1 ? 1 : f <= 2 ? 2 : (f <= 2.5 && big) ? 2.5 : f <= 5 ? 5
+                : (f <= 7.5 && big) ? 7.5 : 10;
+        return Math.round(nice * exp);
+    }
+
+    // ---------- 04/05) Tables ----------
+
     private static String technicalTables(Map<String, List<Map<String, Object>>> sections) {
         StringBuilder h = new StringBuilder();
         for (Map.Entry<String, List<Map<String, Object>>> section : sections.entrySet()) {
+            List<Map<String, Object>> rows = section.getValue();
             h.append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' ")
-             .append("bgcolor='#FFFFFF' style='background-color:#FFFFFF;border-collapse:collapse;")
-             .append("margin-bottom:11px;border-radius:12px;'><tr><td style='padding:16px 15px;'>")
-             .append("<div style='font-size:14px;line-height:21px;font-weight:bold;color:")
-             .append(NAVY).append(";margin-bottom:10px;'>")
-             .append(escape(section.getKey())).append("</div>")
-             .append(styledTable(section.getValue()))
-             .append("</td></tr></table>")
-             .append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' ")
-             .append("width='100%'><tr><td height='10' style='height:10px;font-size:0;line-height:0;'>")
-             .append("&nbsp;</td></tr></table>");
+             .append("bgcolor='#FFFFFF' style='background-color:#FFFFFF;border-collapse:separate;")
+             .append("margin-bottom:10px;border-radius:12px;'><tr><td style='padding:15px 15px;'>")
+             .append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%'><tr>")
+             .append("<td style='font-size:14px;line-height:21px;font-weight:bold;color:")
+             .append(NAVY).append(";'>").append(escape(section.getKey())).append("</td>")
+             .append("<td align='right' style='font-size:11px;color:").append(MUTED).append(";'>")
+             .append(hasRows(rows) ? fmt(rows.size()) + " ligne(s)" : "").append("</td></tr></table>")
+             .append("<div style='height:8px;font-size:0;line-height:0;'>&nbsp;</div>")
+             .append(styledTable(rows))
+             .append("</td></tr></table>");
         }
         return h.toString();
     }
 
+    private static final Set<String> STATUS_COLUMNS = Set.of("status", "execution_status", "engine_status");
+
     private static String styledTable(List<Map<String, Object>> rows) {
         if (!hasRows(rows)) {
-            return "<div style='font-size:12px;padding:7px 0;color:#15816F;'>"
+            return "<div style='font-size:12px;padding:4px 0;color:" + GREEN + ";'>"
                     + "&#10003; Aucun &eacute;l&eacute;ment</div>";
         }
         List<String> columns = new ArrayList<>(rows.get(0).keySet());
@@ -898,7 +1216,7 @@ public class MorningCheckFunction {
          .append("<tr bgcolor='#EDF3FA' style='background-color:#EDF3FA;'>");
         for (String col : columns) {
             h.append("<th align='left' style='font-family:Arial,sans-serif;color:#536680;")
-             .append("font-size:10px;line-height:16px;text-align:left;padding:9px 6px;")
+             .append("font-size:10px;line-height:16px;text-align:left;padding:8px 6px;")
              .append("overflow-wrap:anywhere;'>").append(escape(col)).append("</th>");
         }
         h.append("</tr>");
@@ -910,10 +1228,11 @@ public class MorningCheckFunction {
                     : "<tr bgcolor='#F7FAFD' style='background-color:#F7FAFD;'>");
             for (String col : columns) {
                 Object value = row.get(col);
+                String text = value == null ? "" : String.valueOf(value);
                 h.append("<td valign='top' style='font-family:Arial,sans-serif;font-size:10px;")
-                 .append("color:#30415A;line-height:16px;padding:9px 6px;vertical-align:top;")
-                 .append("overflow-wrap:anywhere;word-break:break-word;'>")
-                 .append(escape(value == null ? "" : String.valueOf(value)))
+                 .append("color:#30415A;line-height:16px;padding:8px 6px;vertical-align:top;")
+                 .append("border-bottom:1px solid #F0F3F8;overflow-wrap:anywhere;word-break:break-word;'>")
+                 .append(STATUS_COLUMNS.contains(col.toLowerCase(Locale.ROOT)) ? statusBadge(text) : escape(text))
                  .append("</td>");
             }
             h.append("</tr>");
@@ -926,6 +1245,93 @@ public class MorningCheckFunction {
              .append(fmt(rows.size())).append(".</div>");
         }
         return h.toString();
+    }
+
+    private static String statusBadge(String status) {
+        String s = status.toUpperCase(Locale.ROOT);
+        String fg;
+        String bg;
+        if (s.equals("FAILED") || s.equals("ERROR") || s.contains("STOPPED") || s.equals("NO_BATCH_FOUND")) {
+            fg = "#C2403F";
+            bg = "#FDECEC";
+        } else if (s.equals("SUSPENDED") || s.equals("RUNNING") || s.equals("PENDING")) {
+            fg = "#A86A0C";
+            bg = "#FDF3E1";
+        } else if (s.equals("DONE") || s.equals("SUCCESS") || s.equals("COMPLETED") || s.equals("OK")) {
+            fg = GREEN;
+            bg = "#E3F6F1";
+        } else {
+            fg = "#536680";
+            bg = "#EEF1F6";
+        }
+        return "<span style='display:inline-block;padding:1px 7px;border-radius:8px;font-size:9px;white-space:nowrap;"
+                + "font-weight:bold;letter-spacing:.3px;color:" + fg + ";background-color:" + bg + ";'>"
+                + escape(status) + "</span>";
+    }
+
+    // ---------- Helpers ----------
+
+    // ---------- Rapprochement (matching) ----------
+
+    /** Adds match_rate_pm (per mille of new masters attached to an existing golden) to each row. */
+    static List<Map<String, Object>> withMatchRate(List<Map<String, Object>> rows) {
+        for (Map<String, Object> row : rows) {
+            row.put("match_rate_pm", ratePerMille(number(row, "masters_attached"), number(row, "masters_new")));
+        }
+        return rows;
+    }
+
+    private static long ratePerMille(long part, long whole) {
+        return whole <= 0 ? 0 : Math.round(part * 1000.0 / whole);
+    }
+
+    private static long sum(List<Map<String, Object>> rows, String key) {
+        long total = 0;
+        for (Map<String, Object> row : rows) total += number(row, key);
+        return total;
+    }
+
+    /** Per mille -> "41,2 %". */
+    private static String fmtRate(long perMille) {
+        return String.format(FR, "%.1f", perMille / 10.0) + " %";
+    }
+
+    /** Per mille -> "41 %" (bar labels and axis). */
+    private static String fmtRateShort(long perMille) {
+        return Math.round(perMille / 10.0) + " %";
+    }
+
+    /** Difference between two rates, in percentage points. */
+    private static String deltaPoints(long current, long previous, String suffix) {
+        long diff = current - previous;   // per mille: 10 = 1 point
+        int direction = Math.abs(diff) < 5 ? 0 : (diff > 0 ? 1 : -1);
+        String arrow = direction > 0 ? "&#9650;" : direction < 0 ? "&#9660;" : "=";
+        String text = direction == 0 ? "stable"
+                : (diff > 0 ? "+" : "&minus;") + String.format(FR, "%.1f", Math.abs(diff) / 10.0) + " pt";
+        String fg = direction == 0 ? MUTED : "#3159C9";
+        String bg = direction == 0 ? "#EEF1F6" : "#E8EFFE";
+        return "<span style='display:inline-block;padding:2px 8px;border-radius:10px;font-size:10px;"
+                + "line-height:16px;font-weight:bold;color:" + fg + ";background-color:" + bg + ";'>"
+                + arrow + " " + text + "</span><span style='font-size:10px;color:" + MUTED + ";'>&nbsp; "
+                + escape(suffix) + "</span>";
+    }
+
+    private static String stockPill() {
+        return "<span style='display:inline-block;padding:2px 8px;border-radius:10px;font-size:10px;"
+                + "line-height:16px;font-weight:bold;color:" + MUTED + ";background-color:#EEF1F6;'>"
+                + "&#9679; &eacute;tat actuel</span><span style='font-size:10px;color:" + MUTED
+                + ";'>&nbsp; duplicate manager</span>";
+    }
+
+    /** Mixes a colour with white; ratio 0 = unchanged, 1 = white. */
+    static String blend(String hex, double ratio) {
+        int r = Integer.parseInt(hex.substring(1, 3), 16);
+        int g = Integer.parseInt(hex.substring(3, 5), 16);
+        int b = Integer.parseInt(hex.substring(5, 7), 16);
+        r = (int) Math.round(r + (255 - r) * ratio);
+        g = (int) Math.round(g + (255 - g) * ratio);
+        b = (int) Math.round(b + (255 - b) * ratio);
+        return String.format("#%02X%02X%02X", r, g, b);
     }
 
     private static long number(Map<String, Object> row, String key) {
@@ -947,8 +1353,21 @@ public class MorningCheckFunction {
 
     private static String fmt(long n) {
         return java.text.NumberFormat.getIntegerInstance(FR).format(n)
-                .replace('\u202f', ' ')
-                .replace('\u00a0', ' ');
+                .replace(' ', ' ')
+                .replace(' ', ' ');
+    }
+
+    /** 1 234 stays as is; with compact=true or from 10 000, values become 1,2k / 12,3k. */
+    private static String fmtCompact(long n, boolean compact) {
+        if (n < 1000 || (!compact && n < 10_000)) return fmt(n);
+        double k = n / 1000.0;
+        String s = k >= 100 ? String.valueOf(Math.round(k))
+                : String.format(FR, "%.1f", k).replace(",0", "");
+        return s + "k";
+    }
+
+    private static String fmtPct(double pct) {
+        return pct >= 10 ? String.valueOf(Math.round(pct)) : String.format(FR, "%.1f", pct);
     }
 
     private static boolean hasRows(List<Map<String, Object>> rows) {
