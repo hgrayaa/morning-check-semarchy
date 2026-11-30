@@ -8,24 +8,53 @@ public final class DbUtil {
 
     private DbUtil() {}
 
+    /**
+     * Opens one read-only connection to reuse for a whole run.
+     * ApplicationName makes the session visible in pg_stat_activity, and
+     * statement_timeout stops a single query from blocking the function.
+     */
+    public static Connection open(String jdbcUrl, String user, String pass,
+                                  String applicationName, int statementTimeoutSeconds) throws SQLException {
+        Properties props = new Properties();
+        props.setProperty("user", user);
+        props.setProperty("password", pass);
+        props.setProperty("ApplicationName", applicationName);
+        props.setProperty("options", "-c statement_timeout=" + (statementTimeoutSeconds * 1000L));
+        props.setProperty("readOnlyMode", "always");
+        Connection conn = DriverManager.getConnection(jdbcUrl, props);
+        conn.setReadOnly(true);
+        return conn;
+    }
+
+    /** Runs one query on an already open connection. */
+    public static List<Map<String, Object>> query(Connection conn, String sql) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            return toRows(rs);
+        }
+    }
+
     public static List<Map<String, Object>> query(String jdbcUrl, String user, String pass, String sql) throws SQLException {
         try (Connection conn = DriverManager.getConnection(jdbcUrl, user, pass);
              PreparedStatement ps = conn.prepareStatement(sql);
              ResultSet rs = ps.executeQuery()) {
-
-            List<Map<String, Object>> rows = new ArrayList<>();
-            ResultSetMetaData md = rs.getMetaData();
-            int cols = md.getColumnCount();
-
-            while (rs.next()) {
-                Map<String, Object> row = new LinkedHashMap<>();
-                for (int i = 1; i <= cols; i++) {
-                    row.put(md.getColumnLabel(i), rs.getObject(i));
-                }
-                rows.add(row);
-            }
-            return rows;
+            return toRows(rs);
         }
+    }
+
+    private static List<Map<String, Object>> toRows(ResultSet rs) throws SQLException {
+        List<Map<String, Object>> rows = new ArrayList<>();
+        ResultSetMetaData md = rs.getMetaData();
+        int cols = md.getColumnCount();
+
+        while (rs.next()) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            for (int i = 1; i <= cols; i++) {
+                row.put(md.getColumnLabel(i), rs.getObject(i));
+            }
+            rows.add(row);
+        }
+        return rows;
     }
 
     public static String toHtmlTable(List<Map<String, Object>> rows) {
