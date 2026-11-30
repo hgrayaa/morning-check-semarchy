@@ -3,7 +3,6 @@ package com.cdh.monitoring;
 import com.microsoft.azure.functions.ExecutionContext;
 import com.microsoft.azure.functions.annotation.FunctionName;
 import com.microsoft.azure.functions.annotation.TimerTrigger;
-
 import java.sql.Connection;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
