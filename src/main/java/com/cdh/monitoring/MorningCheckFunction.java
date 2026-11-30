@@ -17,7 +17,8 @@ import java.util.*;
  *
  * Email sections:
  *  - 00 Incidents to handle now (only when something is active)
- *  - 01 Rolling 24-hour summary, compared with the previous 24 hours
+ *  - 01 Rolling 24-hour summary, compared with the previous 24 hours (incl. rapprochement rate
+ *       and merge suggestions waiting for a decision)
  *  - 02 Weekly activity (7 full days) compared with the previous 7 days
  *  - 03 Monthly trend (30 full days, 6 buckets of 5 days) compared with the previous 30 days
  *  - 04 Technical tables for the last 24 hours
@@ -102,8 +103,31 @@ public class MorningCheckFunction {
             from semarchy_repository.mta_data_notif_log
           ) x
           where ts >= now() - interval '48 hours'
+        ),
+        m as (
+          -- New masters and how many joined a golden that already existed before them.
+          -- Within a job the golden is certified after the master, so a golden created
+          -- by the same load has b_credate >= the master's b_credate.
+          select
+            count(*) filter (where md.b_credate >= now() - interval '24 hours') as masters_new,
+            count(*) filter (where md.b_credate <  now() - interval '24 hours') as masters_new_prev,
+            count(*) filter (where md.b_credate >= now() - interval '24 hours'
+                               and gd.b_credate < md.b_credate) as masters_attached,
+            count(*) filter (where md.b_credate <  now() - interval '24 hours'
+                               and gd.b_credate < md.b_credate) as masters_attached_prev
+          from semarchy_data_location_account.md_account md
+          left join semarchy_data_location_account.gd_account gd
+            on gd.account_id = md.account_id
+          where md.b_credate >= now() - interval '48 hours'
         )
-        select * from g, r, s, j, n;
+        select * from g, r, s, j, n, m;
+        """;
+
+    // ---------- 01) Merge suggestions waiting for a decision (current state) ----------
+    private static final String SQL_SUGGESTED_MERGES = """
+        select count(*) as suggested_merges
+        from semarchy_data_location_account.gd_account
+        where b_hassuggmerge;
         """;
 
     // ---------- 02/03) Daily trend over the last 60 full calendar days ----------
@@ -159,6 +183,16 @@ public class MorningCheckFunction {
           where coalesce("timestamp",upddate,credate) >= current_date - %1$d
             and coalesce("timestamp",upddate,credate) < current_date
           group by 1
+        ),
+        mst as (
+          select md.b_credate::date as day,
+                 count(*) as total,
+                 count(*) filter (where gd.b_credate < md.b_credate) as attached
+          from semarchy_data_location_account.md_account md
+          left join semarchy_data_location_account.gd_account gd
+            on gd.account_id = md.account_id
+          where md.b_credate >= current_date - %1$d and md.b_credate < current_date
+          group by 1
         )
         select d.day,
                coalesce(gc.nb,0) as golden_created,
@@ -168,7 +202,9 @@ public class MorningCheckFunction {
                coalesce(jobs.errors,0) as job_errors,
                coalesce(jobs.total,0) as job_total,
                coalesce(notifs.errors,0) as notif_errors,
-               coalesce(notifs.total,0) as notif_total
+               coalesce(notifs.total,0) as notif_total,
+               coalesce(mst.total,0) as masters_new,
+               coalesce(mst.attached,0) as masters_attached
         from days d
         left join gc       on gc.day = d.day
         left join gu       on gu.day = d.day
@@ -176,6 +212,7 @@ public class MorningCheckFunction {
         left join matching on matching.day = d.day
         left join jobs     on jobs.day = d.day
         left join notifs   on notifs.day = d.day
+        left join mst      on mst.day = d.day
         order by d.day;
         """.formatted(TREND_DAYS);
 
@@ -394,6 +431,8 @@ public class MorningCheckFunction {
     private static final String CORAL = "#EE6A69";
     private static final String PINK = "#E66CA4";
     private static final String GREEN = "#15816F";
+    private static final String SKY = "#2D9CDB";
+    private static final String INDIGO = "#5B5BD6";
 
     /** A timer trigger runs daily at 07:30 UTC; the weekend test uses Europe/Paris. */
     @FunctionName("MorningCheckSemarchy")
@@ -471,6 +510,7 @@ public class MorningCheckFunction {
     /** Everything the email needs, loaded once. */
     record Report(
             Map<String, Object> daily,
+            long suggestedMerges,
             List<Map<String, Object>> trend,
             List<Map<String, Object>> activeJobs,
             List<Map<String, Object>> activeNotifs,
@@ -528,7 +568,10 @@ public class MorningCheckFunction {
         currentState.put("Matching · Suspects par règle (état global)",
                 DbUtil.query(conn, SQL_MATCH_SUSPECTS_TOTAL_BY_RULE));
 
-        return new Report(dailyRows.get(0), trend, activeJobs, activeNotifs, stuckJobs,
+        List<Map<String, Object>> suggestedRows = DbUtil.query(conn, SQL_SUGGESTED_MERGES);
+        long suggestedMerges = hasRows(suggestedRows) ? number(suggestedRows.get(0), "suggested_merges") : 0;
+
+        return new Report(dailyRows.get(0), suggestedMerges, trend, activeJobs, activeNotifs, stuckJobs,
                 engineStopped, details24h, currentState);
     }
 
@@ -538,7 +581,7 @@ public class MorningCheckFunction {
 
     static String buildHtml(String env, String now, Report r) {
         boolean hasAlert = r.hasAlert();
-        List<Map<String, Object>> trend = r.trend();
+        List<Map<String, Object>> trend = withMatchRate(r.trend());
         int n = trend.size();
         List<Map<String, Object>> week = trend.subList(Math.max(0, n - 7), n);
         List<Map<String, Object>> weekPrev = trend.subList(Math.max(0, n - 14), Math.max(0, n - 7));
@@ -569,7 +612,7 @@ public class MorningCheckFunction {
 
         h.append(sectionHeading("01", "Synthèse journalière",
                 "24 dernières heures glissantes · comparées aux 24 heures précédentes", BLUE));
-        h.append(dailyGrid(r.daily(), week));
+        h.append(dailyGrid(r.daily(), week, r.suggestedMerges()));
 
         h.append(sectionHeading("02", "Activité hebdomadaire",
                 "7 derniers jours complets · comparés aux 7 jours précédents", BLUE));
@@ -577,11 +620,12 @@ public class MorningCheckFunction {
 
         h.append(sectionHeading("03", "Tendance mensuelle",
                 "30 derniers jours complets en 6 périodes de 5 jours · comparés aux 30 jours précédents", BLUE));
-        h.append(chartGrid(aggregateToFiveDayBuckets(month), monthPrev, "/ 5 j", "vs 30 j préc."));
+        h.append(chartGrid(withMatchRate(aggregateToFiveDayBuckets(month)), monthPrev, "/ 5 j", "vs 30 j préc."));
 
         h.append(note("Les graphiques comptent des événements par date dans PostgreSQL. Golden records : "
                 + "GD_ACCOUNT. Rejets : lignes SD_ACCOUNT avec b_error_status. Matching : suspects "
-                + "DU_ACCOUNT, pas des fusions confirmées. La barre foncée marque le pic de la période."));
+                + "DU_ACCOUNT, pas des fusions confirmées. Rapprochement : nouveau master (MD_ACCOUNT) rattaché "
+                + "à un golden créé avant lui. La barre foncée marque le pic de la période."));
 
         h.append(sectionHeading("04", "Statistiques techniques", "Dernières 24 heures", BLUE));
         h.append(technicalTables(r.details24h()));
@@ -724,23 +768,34 @@ public class MorningCheckFunction {
             {"Rejets", "rejected", AMBER, "Lignes SD_ACCOUNT en erreur", "bad"},
             {"Suspects de matching", "suspects", PURPLE, "Lignes DU_ACCOUNT créées", "bad"},
             {"Jobs en erreur", "job_errors", CORAL, "Sur " + "%s" + " batches", "bad"},
-            {"Notifications en erreur", "notif_errors", PINK, "Sur " + "%s" + " envois", "bad"}
+            {"Notifications en erreur", "notif_errors", PINK, "Sur " + "%s" + " envois", "bad"},
+            {"Taux de rapprochement", "match_rate_pm", INDIGO,
+                    "%s nouveaux masters rattachés à un golden existant sur %s", "rate"},
+            {"Suggestions de fusion en attente", "suggested_merges", SKY,
+                    "Goldens avec une fusion suggérée à décider", "stock"}
     };
 
     /** Exactly two borderless columns and three rows. */
-    private static String dailyGrid(Map<String, Object> d, List<Map<String, Object>> week) {
+    private static String dailyGrid(Map<String, Object> d, List<Map<String, Object>> week,
+                                    long suggestedMerges) {
         StringBuilder h = new StringBuilder();
         h.append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' ")
          .append("style='border-collapse:collapse;'>");
-        for (int row = 0; row < 3; row++) {
+        for (int row = 0; row < DAILY_SPECS.length / 2; row++) {
             h.append("<tr>");
             for (int col = 0; col < 2; col++) {
                 String[] s = DAILY_SPECS[row * 2 + col];
-                long value = number(d, s[1]);
-                long prev = number(d, s[1] + "_prev");
+                boolean rate = "rate".equals(s[4]);
+                boolean stock = "stock".equals(s[4]);
+                long value = rate ? ratePerMille(number(d, "masters_attached"), number(d, "masters_new"))
+                        : stock ? suggestedMerges : number(d, s[1]);
+                long prev = rate ? ratePerMille(number(d, "masters_attached_prev"), number(d, "masters_new_prev"))
+                        : number(d, s[1] + "_prev");
                 String description = s[3];
                 if (s[1].equals("job_errors")) description = s[3].formatted(fmt(number(d, "job_total")));
                 if (s[1].equals("notif_errors")) description = s[3].formatted(fmt(number(d, "notif_total")));
+                if (rate) description = s[3].formatted(fmt(number(d, "masters_attached")),
+                        fmt(number(d, "masters_new")));
                 h.append("<td width='50%' valign='top' style='width:50%;padding:6px;'>")
                  .append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' ")
                  .append("width='100%' bgcolor='#FFFFFF' style='background-color:#FFFFFF;")
@@ -754,11 +809,13 @@ public class MorningCheckFunction {
                  .append("<tr><td valign='bottom'>")
                  .append("<div style='color:").append(TEXT)
                  .append(";font-size:29px;font-weight:bold;line-height:38px;margin-top:4px;'>")
-                 .append(fmt(value)).append("</div></td>")
+                 .append(rate ? fmtRate(value) : fmt(value)).append("</div></td>")
                  .append("<td align='right' valign='bottom' style='padding-bottom:6px;'>")
-                 .append(sparkline(week, s[1], s[2])).append("</td></tr></table>")
+                 .append(stock ? "" : sparkline(week, s[1], s[2])).append("</td></tr></table>")
                  .append("<div style='margin-top:4px;'>")
-                 .append(deltaPill(value, prev, "bad".equals(s[4]), "vs 24 h préc. (" + fmt(prev) + ")"))
+                 .append(stock ? stockPill()
+                         : rate ? deltaPoints(value, prev, "vs 24 h préc. (" + fmtRate(prev) + ")")
+                         : deltaPill(value, prev, "bad".equals(s[4]), "vs 24 h préc. (" + fmt(prev) + ")"))
                  .append("</div>")
                  .append("<div style='color:").append(MUTED)
                  .append(";font-size:11px;line-height:17px;margin-top:6px;'>")
@@ -842,7 +899,13 @@ public class MorningCheckFunction {
     // ---------- 02/03) Charts ----------
 
     private record ChartSpec(String title, String subtitle, String[] metrics,
-                             String[] names, String[] colors, boolean upIsBad) {}
+                             String[] names, String[] colors, boolean upIsBad, boolean rate,
+                             String totalMetric) {
+        ChartSpec(String title, String subtitle, String[] metrics,
+                  String[] names, String[] colors, boolean upIsBad) {
+            this(title, subtitle, metrics, names, colors, upIsBad, false, null);
+        }
+    }
 
     private static final ChartSpec[] CHART_SPECS = {
             new ChartSpec("Golden Records", "Créations et mises à jour",
@@ -857,7 +920,13 @@ public class MorningCheckFunction {
             new ChartSpec("Erreurs notifications", "Envois FAILED / ERROR / SUSPENDED",
                     new String[]{"notif_errors"}, new String[]{"Erreurs"}, new String[]{PINK}, true),
             new ChartSpec("Activité jobs", "Nombre de batches",
-                    new String[]{"job_total"}, new String[]{"Batches"}, new String[]{BLUE}, false)
+                    new String[]{"job_total"}, new String[]{"Batches"}, new String[]{BLUE}, false),
+            new ChartSpec("Rapprochements", "Masters rapprochés (total) parmi les nouveaux masters",
+                    new String[]{"masters_new", "masters_attached"},
+                    new String[]{"Nouveaux masters", "Rapprochés"}, new String[]{SKY, INDIGO},
+                    false, false, "masters_attached"),
+            new ChartSpec("Taux de rapprochement", "Part des nouveaux masters rapprochés",
+                    new String[]{"match_rate_pm"}, new String[]{"Taux"}, new String[]{INDIGO}, false, true, null)
     };
 
     /** Exactly two columns by three rows. */
@@ -866,7 +935,7 @@ public class MorningCheckFunction {
         StringBuilder h = new StringBuilder();
         h.append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' ")
          .append("style='border-collapse:collapse;'>");
-        for (int row = 0; row < 3; row++) {
+        for (int row = 0; row < CHART_SPECS.length / 2; row++) {
             h.append("<tr>");
             for (int col = 0; col < 2; col++) {
                 h.append("<td width='50%' valign='top' style='width:50%;padding:6px;'>")
@@ -906,7 +975,18 @@ public class MorningCheckFunction {
         for (Map<String, Object> p : previous) {
             for (String key : spec.metrics()) totalPrev += number(p, key);
         }
-        long niceMax = niceCeil(max);
+        boolean rate = spec.rate();
+        if (spec.totalMetric() != null) {
+            // The headline counts one series only (e.g. masters rapprochés, not new + rapprochés).
+            total = sum(points, spec.totalMetric());
+            totalPrev = sum(previous, spec.totalMetric());
+        }
+        if (rate) {
+            // Overall rate of the period, not the sum of the daily rates.
+            total = ratePerMille(sum(points, "masters_attached"), sum(points, "masters_new"));
+            totalPrev = ratePerMille(sum(previous, "masters_attached"), sum(previous, "masters_new"));
+        }
+        long niceMax = rate ? Math.min(1000, Math.max(100, niceCeil(max))) : niceCeil(max);
         boolean compact = m > 1;
 
         StringBuilder h = new StringBuilder();
@@ -921,9 +1001,11 @@ public class MorningCheckFunction {
          .append(escape(spec.subtitle())).append("</div></td>")
          .append("<td align='right' valign='top' style='white-space:nowrap'>")
          .append("<div style='font-size:20px;line-height:24px;font-weight:bold;color:").append(TEXT).append("'>")
-         .append(fmt(total)).append("</div></td></tr></table>")
+         .append(rate ? fmtRate(total) : fmt(total)).append("</div></td></tr></table>")
          .append("<div style='margin:6px 0 2px;'>")
-         .append(deltaPill(total, totalPrev, spec.upIsBad(), compareLabel + " (" + fmt(totalPrev) + ")"))
+         .append(rate
+                 ? deltaPoints(total, totalPrev, compareLabel + " (" + fmtRate(totalPrev) + ")")
+                 : deltaPill(total, totalPrev, spec.upIsBad(), compareLabel + " (" + fmt(totalPrev) + ")"))
          .append("</div>");
 
         // Legend for multi-series charts.
@@ -953,8 +1035,8 @@ public class MorningCheckFunction {
             h.append("<td valign='top' height='").append(rowHeights[row]).append("' style='height:")
              .append(rowHeights[row]).append("px;padding:0 4px 0 0;font-size:9px;line-height:10px;color:")
              .append(MUTED).append(";text-align:right;").append(border).append(bottom).append("'>");
-            if (row == 1) h.append(fmtCompact(niceMax, true));
-            if (row == 2) h.append(fmtCompact(niceMax / 2, true));
+            if (row == 1) h.append(rate ? fmtRateShort(niceMax) : fmtCompact(niceMax, true));
+            if (row == 2) h.append(rate ? fmtRateShort(niceMax / 2) : fmtCompact(niceMax / 2, true));
             h.append("</td>");
 
             for (int i = 0; i < points.size(); i++) {
@@ -967,7 +1049,8 @@ public class MorningCheckFunction {
                     h.append("<td valign='bottom' align='center' height='").append(rowHeights[row])
                      .append("' style='height:").append(rowHeights[row]).append("px;padding:0;")
                      .append(border).append(bottom).append("'>")
-                     .append(barSegment(row, bar, half, v, color, peak, compact, m))
+                     .append(barSegment(row, bar, half, v,
+                             rate ? fmtRateShort(v) : fmtCompact(v, compact), color, peak, m))
                      .append("</td>");
                 }
             }
@@ -976,7 +1059,7 @@ public class MorningCheckFunction {
 
         // X-axis labels; "0" under the y axis.
         h.append("<tr><td valign='top' style='padding:3px 4px 0 0;font-size:9px;line-height:10px;color:")
-         .append(MUTED).append(";text-align:right;'>0</td>");
+         .append(MUTED).append(";text-align:right;'>").append(rate ? "0 %" : "0").append("</td>");
         for (int i = 0; i < points.size(); i++) {
             boolean isPeak = false;
             for (int k = 0; k < m; k++) isPeak |= peakIndex[k] == i;
@@ -987,16 +1070,24 @@ public class MorningCheckFunction {
         }
         h.append("</tr></table>");
 
-        // Footer: average and peak.
-        long avg = points.isEmpty() ? 0 : Math.round(total / (double) (points.size() * m));
+        // Footer: average (or overall rate) and peak.
         int mainPeak = peakIndex[m - 1] >= 0 ? peakIndex[m - 1] : peakIndex[0];
-        h.append("<div style='margin-top:9px;font-size:10px;line-height:15px;color:").append(MUTED).append(";'>")
-         .append("Moy. <b style='color:").append(TEXT).append(";'>").append(fmt(avg)).append("</b> ")
-         .append(escape(perUnit + (m > 1 ? " par série" : "")));
+        long peak = peakValue[m - 1] > 0 ? peakValue[m - 1] : peakValue[0];
+        h.append("<div style='margin-top:9px;font-size:10px;line-height:15px;color:").append(MUTED).append(";'>");
+        if (rate) {
+            h.append("Taux global <b style='color:").append(TEXT).append(";'>").append(fmtRate(total))
+             .append("</b> (").append(fmt(sum(points, "masters_attached"))).append(" / ")
+             .append(fmt(sum(points, "masters_new"))).append(")");
+        } else {
+            boolean perSeries = m > 1 && spec.totalMetric() == null;
+            long avg = points.isEmpty() ? 0 : Math.round(total / (double) (points.size() * (perSeries ? m : 1)));
+            h.append("Moy. <b style='color:").append(TEXT).append(";'>").append(fmt(avg)).append("</b> ")
+             .append(escape(perUnit + (perSeries ? " par série" : "")));
+        }
         if (mainPeak >= 0) {
             h.append(" &nbsp;&middot;&nbsp; Pic <b style='color:").append(TEXT).append(";'>")
              .append(escape(chartLabel(points.get(mainPeak)))).append("</b> (")
-             .append(fmt(peakValue[m - 1] > 0 ? peakValue[m - 1] : peakValue[0])).append(")");
+             .append(rate ? fmtRate(peak) : fmt(peak)).append(")");
         }
         h.append("</div></td></tr></table>");
         return h.toString();
@@ -1007,8 +1098,8 @@ public class MorningCheckFunction {
      * The value label goes right above the bar, or at the bottom of the row above when the
      * cell holding the top of the bar has no room left for it.
      */
-    private static String barSegment(int row, int bar, int half, long value, String color,
-                                     boolean peak, boolean compact, int seriesCount) {
+    private static String barSegment(int row, int bar, int half, long value, String label,
+                                     String color, boolean peak, int seriesCount) {
         int fillLower = Math.min(bar, half);
         int fillUpper = Math.max(0, Math.min(bar - half, half));
         int fill = row == 2 ? fillLower : row == 1 ? fillUpper : 0;
@@ -1024,7 +1115,7 @@ public class MorningCheckFunction {
             h.append("<div style='font-size:9px;line-height:").append(LABEL_HEIGHT).append("px;height:")
              .append(LABEL_HEIGHT).append("px;white-space:nowrap;color:").append(peak ? NAVY : MUTED)
              .append(";").append(peak ? "font-weight:bold;" : "").append("'>")
-             .append(fmtCompact(value, compact)).append("</div>");
+             .append(label).append("</div>");
         }
         if (fill > 0) {
             h.append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='")
@@ -1053,7 +1144,8 @@ public class MorningCheckFunction {
     private static List<Map<String, Object>> aggregateToFiveDayBuckets(List<Map<String, Object>> days) {
         List<Map<String, Object>> out = new ArrayList<>();
         String[] metrics = {"golden_created", "golden_updated", "rejected", "suspects",
-                "job_errors", "job_total", "notif_errors", "notif_total"};
+                "job_errors", "job_total", "notif_errors", "notif_total",
+                "masters_new", "masters_attached"};
         for (int start = 0; start < days.size(); start += 5) {
             int end = Math.min(start + 5, days.size());
             Map<String, Object> bucket = new LinkedHashMap<>();
@@ -1178,6 +1270,58 @@ public class MorningCheckFunction {
     }
 
     // ---------- Helpers ----------
+
+    // ---------- Rapprochement (matching) ----------
+
+    /** Adds match_rate_pm (per mille of new masters attached to an existing golden) to each row. */
+    static List<Map<String, Object>> withMatchRate(List<Map<String, Object>> rows) {
+        for (Map<String, Object> row : rows) {
+            row.put("match_rate_pm", ratePerMille(number(row, "masters_attached"), number(row, "masters_new")));
+        }
+        return rows;
+    }
+
+    private static long ratePerMille(long part, long whole) {
+        return whole <= 0 ? 0 : Math.round(part * 1000.0 / whole);
+    }
+
+    private static long sum(List<Map<String, Object>> rows, String key) {
+        long total = 0;
+        for (Map<String, Object> row : rows) total += number(row, key);
+        return total;
+    }
+
+    /** Per mille -> "41,2 %". */
+    private static String fmtRate(long perMille) {
+        return String.format(FR, "%.1f", perMille / 10.0) + " %";
+    }
+
+    /** Per mille -> "41 %" (bar labels and axis). */
+    private static String fmtRateShort(long perMille) {
+        return Math.round(perMille / 10.0) + " %";
+    }
+
+    /** Difference between two rates, in percentage points. */
+    private static String deltaPoints(long current, long previous, String suffix) {
+        long diff = current - previous;   // per mille: 10 = 1 point
+        int direction = Math.abs(diff) < 5 ? 0 : (diff > 0 ? 1 : -1);
+        String arrow = direction > 0 ? "&#9650;" : direction < 0 ? "&#9660;" : "=";
+        String text = direction == 0 ? "stable"
+                : (diff > 0 ? "+" : "&minus;") + String.format(FR, "%.1f", Math.abs(diff) / 10.0) + " pt";
+        String fg = direction == 0 ? MUTED : "#3159C9";
+        String bg = direction == 0 ? "#EEF1F6" : "#E8EFFE";
+        return "<span style='display:inline-block;padding:2px 8px;border-radius:10px;font-size:10px;"
+                + "line-height:16px;font-weight:bold;color:" + fg + ";background-color:" + bg + ";'>"
+                + arrow + " " + text + "</span><span style='font-size:10px;color:" + MUTED + ";'>&nbsp; "
+                + escape(suffix) + "</span>";
+    }
+
+    private static String stockPill() {
+        return "<span style='display:inline-block;padding:2px 8px;border-radius:10px;font-size:10px;"
+                + "line-height:16px;font-weight:bold;color:" + MUTED + ";background-color:#EEF1F6;'>"
+                + "&#9679; &eacute;tat actuel</span><span style='font-size:10px;color:" + MUTED
+                + ";'>&nbsp; duplicate manager</span>";
+    }
 
     /** Mixes a colour with white; ratio 0 = unchanged, 1 = white. */
     static String blend(String hex, double ratio) {

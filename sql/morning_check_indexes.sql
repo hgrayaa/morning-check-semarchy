@@ -24,6 +24,7 @@ where (schemaname, tablename, attname) in (
   ('semarchy_data_location_account', 'gd_account', 'b_upddate'),
   ('semarchy_data_location_account', 'sd_account', 'b_credate'),
   ('semarchy_data_location_account', 'du_account', 'b_credate'),
+  ('semarchy_data_location_account', 'md_account', 'b_credate'),
   ('semarchy_repository', 'mta_integ_batch', 'upddate')
 );
 
@@ -42,6 +43,10 @@ create index concurrently if not exists brin_sd_account_b_credate
 create index concurrently if not exists brin_du_account_b_credate
   on semarchy_data_location_account.du_account using brin (b_credate);
 
+-- 3 bis) Nouveaux masters (MD_ACCOUNT) pour le taux de rapprochement
+create index concurrently if not exists brin_md_account_b_credate
+  on semarchy_data_location_account.md_account using brin (b_credate);
+
 -- 4) Batches d'intégration (table de taille modeste : btree classique)
 create index concurrently if not exists ix_mta_integ_batch_upddate
   on semarchy_repository.mta_integ_batch (upddate);
@@ -54,6 +59,7 @@ join pg_class c on c.oid = i.indexrelid
 join pg_namespace n on n.oid = c.relnamespace
 where c.relname in ('brin_gd_account_b_credate', 'brin_gd_account_b_upddate',
                     'brin_sd_account_b_credate', 'brin_du_account_b_credate',
+                    'brin_md_account_b_credate',
                     'ix_mta_integ_batch_upddate');
 
 -- 6) Exemple de contrôle du plan (doit utiliser un Bitmap Index Scan sur l'index BRIN)
@@ -66,4 +72,5 @@ where c.relname in ('brin_gd_account_b_credate', 'brin_gd_account_b_upddate',
 -- drop index concurrently if exists semarchy_data_location_account.brin_gd_account_b_upddate;
 -- drop index concurrently if exists semarchy_data_location_account.brin_sd_account_b_credate;
 -- drop index concurrently if exists semarchy_data_location_account.brin_du_account_b_credate;
+-- drop index concurrently if exists semarchy_data_location_account.brin_md_account_b_credate;
 -- drop index concurrently if exists semarchy_repository.ix_mta_integ_batch_upddate;

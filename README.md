@@ -4,7 +4,7 @@ Azure Functions (Java 17, Linux) qui surveillent le Customer Data Hub ELIS (Sema
 
 | Fonction | Déclencheur | Rôle |
 |---|---|---|
-| `MorningCheckSemarchy` | Timer `0 30 7 * * *` | Mail quotidien « Morning Pulse » : incidents actifs, synthèse 24 h, tendances 7 et 30 jours, tableaux techniques. Objet `[OK]` ou `[ALERT]`. |
+| `MorningCheckSemarchy` | Timer `0 30 7 * * *` | Mail quotidien « Morning Pulse » : incidents actifs, synthèse 24 h (dont taux de rapprochement et suggestions de fusion en attente), tendances 7 et 30 jours, tableaux techniques. Objet `[OK]` ou `[ALERT]`. |
 | `SemarchyAlertMonitoring` | Timer toutes les 5 min | Mail d'alerte uniquement en cas d'anomalie, entre 7 h et 22 h (Paris), hors week-end. |
 
 ## Paramètres (App Settings)
@@ -47,3 +47,11 @@ Points d'attention :
 `sql/morning_check_indexes.sql` contient les index BRIN / btree qui évitent les full scans des
 requêtes du Morning Check. À lancer manuellement (STG d'abord), en lisant les précautions en tête
 du script.
+
+## Indicateurs de rapprochement
+
+- **Taux de rapprochement** : part des masters créés (`MD_ACCOUNT.b_credate`) rattachés à un golden
+  qui existait déjà avant eux (`GD_ACCOUNT.b_credate < MD_ACCOUNT.b_credate`, jointure sur `account_id`).
+  Un master qui crée son propre golden n'est pas compté comme rapproché.
+- **Suggestions de fusion en attente** : nombre de goldens avec `b_hassuggmerge = true` (état actuel),
+  c'est-à-dire les fusions proposées par les règles sous le seuil de fusion automatique et pas encore décidées.
