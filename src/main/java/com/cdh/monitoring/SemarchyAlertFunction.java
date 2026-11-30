@@ -208,7 +208,10 @@ public class SemarchyAlertFunction {
             }
 
             String now = currentTime.toLocalDateTime().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"));
-            String subject = "[ALERT] MDM Account Monitoring - " + envName + " - " + now;
+            int incidents = blockedJobs.size() + runningLongJobs.size() + notifErrors.size()
+                    + (hasRows(engineStopped) ? 1 : 0);
+            String subject = "[ALERT] MDM Account Monitoring - " + envName + " - " + now
+                    + " - " + incidents + " incident(s)";
 
             String html = buildHtml(envName, now, blockedJobs, runningLongJobs, notifErrors, engineStopped);
 
@@ -257,7 +260,27 @@ public class SemarchyAlertFunction {
         }
     }
 
-    private static String buildHtml(
+    // =====================================================================================
+    // HTML (same visual language as the Morning Pulse; tables and inline styles only,
+    // so that Outlook renders it the same way)
+    // =====================================================================================
+
+    private static final String BG = "#EEF2F8";
+    private static final String NAVY = "#142440";
+    private static final String TEXT = "#1B2B46";
+    private static final String MUTED = "#75839B";
+    private static final String CORAL = "#EE6A69";
+    private static final String AMBER = "#E7A23B";
+    private static final String PINK = "#E66CA4";
+    private static final String TEAL = "#10B6A4";
+    private static final String GREEN = "#15816F";
+
+    private static final java.util.Set<String> STATUS_COLUMNS =
+            java.util.Set.of("status", "execution_status", "engine_status");
+    private static final java.util.Set<String> MESSAGE_COLUMNS =
+            java.util.Set.of("job_message", "error_message");
+
+    static String buildHtml(
             String env,
             String now,
             List<Map<String, Object>> blockedJobs,
@@ -265,161 +288,211 @@ public class SemarchyAlertFunction {
             List<Map<String, Object>> notifErrors,
             List<Map<String, Object>> engineStopped
     ) {
-        StringBuilder sb = new StringBuilder();
+        int incidents = size(blockedJobs) + size(runningLongJobs) + size(notifErrors)
+                + (hasRows(engineStopped) ? 1 : 0);
 
-        sb.append("<html><body style='font-family:Arial, sans-serif;font-size:13px;'>");
+        StringBuilder h = new StringBuilder(32_768);
+        h.append("<!DOCTYPE html><html lang='fr'><head>")
+         .append("<meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1'>")
+         .append("<title>ELIS - MDM Alert Monitoring</title></head>")
+         .append("<body bgcolor='").append(BG).append("' style='margin:0;padding:0;background-color:").append(BG)
+         .append(";font-family:Arial,Helvetica,sans-serif;color:").append(TEXT).append(";'>")
+         .append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' bgcolor='")
+         .append(BG).append("' style='border-collapse:collapse;background-color:").append(BG).append(";'>")
+         .append("<tr><td align='center' style='padding:24px 12px 34px;'>")
+         .append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='760'")
+         .append(" style='width:100%;max-width:760px;border-collapse:collapse;'>");
 
-        sb.append("<h2 style='color:#a60000;'>")
-          .append("🔴 [ALERT] MDM Account Monitoring")
-          .append("</h2>");
+        // Header: state badge, title, context and one tile per rule.
+        h.append("<tr><td><table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' ")
+         .append("bgcolor='").append(NAVY).append("' style='background-color:").append(NAVY)
+         .append(";border-radius:20px;border-collapse:separate;'><tr><td style='padding:28px 32px 26px;'>")
+         .append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%'>")
+         .append("<tr><td style='font-size:11px;letter-spacing:2px;font-weight:bold;color:#9EB7D6;'>")
+         .append("ELIS &nbsp; / &nbsp; CUSTOMER DATA HUB</td><td align='right'>")
+         .append("<span style='display:inline-block;padding:5px 11px;border-radius:20px;font-size:10px;")
+         .append("font-weight:bold;letter-spacing:1px;background-color:#4A2233;color:#FFB3AE;'>")
+         .append("&#9679;&nbsp; ALERTE &middot; ").append(incidents).append(" INCIDENT")
+         .append(incidents > 1 ? "S" : "").append("</span></td></tr></table>")
+         .append("<p style='font-size:32px;line-height:37px;letter-spacing:-1px;font-weight:bold;")
+         .append("color:#FFFFFF;margin:20px 0 6px;'>Alert Monitor<span style='color:").append(CORAL)
+         .append(";'>.</span></p>")
+         .append("<p style='font-size:13px;line-height:21px;color:#B8C9E2;margin:0;'>")
+         .append(escape(env)).append(" &nbsp;&bull;&nbsp; ").append(escape(now))
+         .append(" &nbsp;&bull;&nbsp; contr&ocirc;le toutes les 5 min, ")
+         .append(MONITORING_START_HOUR).append(" h &ndash; ").append(MONITORING_END_HOUR).append(" h ")
+         .append(escape(MONITORING_TIMEZONE)).append("</p>")
+         .append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' ")
+         .append("style='margin-top:20px;border-collapse:separate;'><tr>")
+         .append(healthTile("Jobs SUSPENDED / FAILED", String.valueOf(size(blockedJobs)), !hasRows(blockedJobs), true))
+         .append(healthTile("Jobs RUNNING &gt; " + RUNNING_JOB_MAX_MINUTES + " min",
+                 String.valueOf(size(runningLongJobs)), !hasRows(runningLongJobs), false))
+         .append(healthTile("Notifications", String.valueOf(size(notifErrors)), !hasRows(notifErrors), false))
+         .append(healthTile("Moteur", hasRows(engineStopped) ? "&Agrave; v&eacute;rifier" : "OK",
+                 !hasRows(engineStopped), false))
+         .append("</tr></table></td></tr></table></td></tr>");
 
-        sb.append("<p>")
-                .append("<b>Env:</b> ").append(escape(env)).append("<br/>")
-                .append("<b>Date:</b> ").append(escape(now)).append("<br/>")
-                .append("<b>Fréquence:</b> toutes les 5 minutes<br/>")
-                .append("<b>Fenêtre de surveillance:</b> ")
-                .append(MONITORING_START_HOUR)
-                .append("h - ")
-                .append(MONITORING_END_HOUR)
-                .append("h")
-                .append("</p>");
+        h.append("<tr><td style='padding:18px 0 0;'>");
 
         if (hasRows(blockedJobs)) {
-            sb.append("<h3>🟥 Jobs – SUSPENDED / FAILED</h3>");
-            sb.append(actionBlock("""
-                Actions recommandées :
-                1. Aller dans Semarchy > Application Builder > Management > Moteur d’exécution.
-                2. Redémarrer le job depuis le moteur d’exécution.
-                3. Analyser ensuite l’erreur dans la colonne job_message.
-                """));
-            sb.append(toAlertHtmlTable(blockedJobs));
+            h.append(card("Jobs SUSPENDED / FAILED", blockedJobs, CORAL, new String[]{
+                    "Ouvrir Semarchy &gt; Application Builder &gt; Management &gt; Moteur d&rsquo;ex&eacute;cution.",
+                    "Red&eacute;marrer le job depuis le moteur d&rsquo;ex&eacute;cution.",
+                    "Analyser ensuite l&rsquo;erreur indiqu&eacute;e dans <b>job_message</b>."}));
         }
-
         if (hasRows(runningLongJobs)) {
-            sb.append("<h3>🟥 Jobs – RUNNING > ")
-                    .append(RUNNING_JOB_MAX_MINUTES)
-                    .append(" minutes</h3>");
-            sb.append(actionBlock("""
-                Actions recommandées :
-                1. Aller dans Semarchy > Application Builder > Management > Moteur d’exécution.
-                2. Vérifier le job RUNNING et la tâche courante.
-                3. Contrôler cur_task_name, cur_task_start_date et job_message.
-                4. Si le job est bloqué, analyser les logs applicatifs puis redémarrer le job si nécessaire.
-                """));
-            sb.append(toAlertHtmlTable(runningLongJobs));
+            h.append(card("Jobs RUNNING depuis plus de " + RUNNING_JOB_MAX_MINUTES + " minutes",
+                    runningLongJobs, AMBER, new String[]{
+                    "Ouvrir Semarchy &gt; Application Builder &gt; Management &gt; Moteur d&rsquo;ex&eacute;cution.",
+                    "V&eacute;rifier le job RUNNING et sa t&acirc;che courante (<b>cur_task_name</b>, "
+                            + "<b>cur_task_start_date</b>).",
+                    "Contr&ocirc;ler <b>job_message</b>.",
+                    "Si le job est bloqu&eacute;, analyser les logs applicatifs puis le relancer si n&eacute;cessaire."}));
         }
-
         if (hasRows(notifErrors)) {
-            sb.append("<h3>🟥 Data Notifications – Erreurs / Suspensions</h3>");
-            sb.append(actionBlock("""
-                Actions recommandées :
-                1. Aller dans Semarchy > Application Builder > Management > Notifications des données.
-                2. Double-cliquer sur la notification en erreur.
-                3. Déplier la notification suspendue.
-                4. Afficher les logs dans les derniers journaux.
-                5. Analyser l’erreur de suspension.
-                6. Cliquer sur le bouton d’action puis sélectionner : traiter ces instances de notifications en un lot.
-                """));
-            sb.append(toAlertHtmlTable(notifErrors));
+            h.append(card("Data Notifications en erreur ou suspendues", notifErrors, PINK, new String[]{
+                    "Ouvrir Semarchy &gt; Application Builder &gt; Management &gt; Notifications des donn&eacute;es.",
+                    "Double-cliquer sur la notification en erreur et d&eacute;plier l&rsquo;instance suspendue.",
+                    "Afficher les derniers journaux et analyser l&rsquo;erreur de suspension.",
+                    "Bouton d&rsquo;action &gt; <b>traiter ces instances de notifications en un lot</b>."}));
         }
-
         if (hasRows(engineStopped)) {
-            sb.append("<h3>🟥 Semarchy Engine probablement arrêté</h3>");
-            sb.append(actionBlock("""
-                Actions recommandées :
-                1. Aller dans Semarchy > Application Builder > Management > Moteur d’exécution.
-                2. Vérifier l’état du moteur.
-                3. Appuyer sur le bouton Play vert pour redémarrer le moteur d’exécution.
-                4. Relancer ensuite le check ou attendre la prochaine exécution automatique.
-                """));
-            sb.append("<p style='color:#a60000;'>")
-                    .append("Aucun batch récent détecté. Dernier batch exécuté il y a plus de ")
-                    .append(ENGINE_IDLE_MINUTES)
-                    .append(" minutes.")
-                    .append("</p>");
-            sb.append(toAlertHtmlTable(engineStopped));
+            h.append(card("Moteur Semarchy probablement arr&ecirc;t&eacute; (aucun batch depuis plus de "
+                    + ENGINE_IDLE_MINUTES + " min)", engineStopped, CORAL, new String[]{
+                    "Ouvrir Semarchy &gt; Application Builder &gt; Management &gt; Moteur d&rsquo;ex&eacute;cution.",
+                    "V&eacute;rifier l&rsquo;&eacute;tat du moteur.",
+                    "Cliquer sur le bouton <b>Play</b> vert pour red&eacute;marrer le moteur.",
+                    "Attendre la prochaine ex&eacute;cution automatique (5 min) pour confirmer le retour &agrave; la normale."}));
         }
 
-        sb.append("<hr/>")
-                .append("<p style='color:#666;font-size:12px;'>")
-                .append("Generated by Azure Function Java - MDM Account Monitoring")
-                .append("</p>");
+        h.append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' ")
+         .append("style='margin-top:14px;'><tr><td style='padding:14px 10px;font-size:11px;color:#8793A6;")
+         .append("line-height:18px;text-align:center;'>")
+         .append("G&eacute;n&eacute;r&eacute; automatiquement par Azure Functions &middot; Java 17 ")
+         .append("&middot; ELIS MDM Monitoring<br>Ce mail n&rsquo;est envoy&eacute; que si au moins ")
+         .append("une anomalie est d&eacute;tect&eacute;e.</td></tr></table>");
 
-        sb.append("</body></html>");
-
-        return sb.toString();
+        h.append("</td></tr></table></td></tr></table></body></html>");
+        return h.toString();
     }
 
-    private static String actionBlock(String text) {
-        return "<div style='background:#fff4e5;border-left:4px solid #f59f00;"
-                + "padding:10px;margin:8px 0 12px 0;font-size:13px;line-height:1.45;'>"
-                + "<pre style='font-family:Arial, sans-serif;white-space:pre-wrap;margin:0;'>"
-                + escape(text.trim())
-                + "</pre></div>";
+    private static String healthTile(String label, String value, boolean ok, boolean first) {
+        return "<td width='25%' valign='top' style='width:25%;padding:0 " + (first ? "6px 0 0" : "6px 0 6px")
+                + ";'><table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' "
+                + "bgcolor='#1E3254' style='background-color:#1E3254;border-radius:12px;'>"
+                + "<tr><td style='padding:11px 13px;border-left:3px solid " + (ok ? TEAL : CORAL)
+                + ";border-radius:12px;'>"
+                + "<div style='font-size:10px;line-height:15px;color:#9EB7D6;'>" + label + "</div>"
+                + "<div style='font-size:19px;line-height:25px;font-weight:bold;color:"
+                + (ok ? "#FFFFFF" : "#FFB3AE") + ";'>" + value + "</div></td></tr></table></td>";
     }
 
-    private static String toAlertHtmlTable(List<Map<String, Object>> rows) {
-        if (rows == null || rows.isEmpty()) {
-            return "<p style='color:#2e7d32;'>Aucun élément</p>";
+    /** One white card per rule in alert: title, count, numbered actions, then the rows. */
+    private static String card(String titleHtml, List<Map<String, Object>> rows, String accent, String[] steps) {
+        StringBuilder h = new StringBuilder();
+        h.append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' ")
+         .append("bgcolor='#FFFFFF' style='background-color:#FFFFFF;border-collapse:separate;")
+         .append("border-radius:14px;margin-bottom:14px;'><tr><td style='padding:18px 18px 16px;")
+         .append("border-left:4px solid ").append(accent).append(";border-radius:14px;'>")
+         .append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%'><tr>")
+         .append("<td style='font-size:16px;line-height:22px;font-weight:bold;color:").append(NAVY).append(";'>")
+         .append(titleHtml).append("</td><td align='right' valign='top'>")
+         .append("<span style='display:inline-block;padding:2px 10px;border-radius:10px;font-size:11px;")
+         .append("font-weight:bold;color:#FFFFFF;background-color:").append(accent).append(";'>")
+         .append(rows.size()).append("</span></td></tr></table>");
+
+        // Recommended actions.
+        h.append("<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' ")
+         .append("bgcolor='#F6F8FC' style='background-color:#F6F8FC;border-radius:10px;margin:12px 0 14px;'>")
+         .append("<tr><td style='padding:11px 14px 9px;'>")
+         .append("<div style='font-size:10px;font-weight:bold;letter-spacing:1px;color:").append(MUTED)
+         .append(";margin-bottom:6px;'>ACTIONS RECOMMAND&Eacute;ES</div>");
+        for (int i = 0; i < steps.length; i++) {
+            h.append("<table role='presentation' border='0' cellpadding='0' cellspacing='0'><tr>")
+             .append("<td valign='top' style='padding:0 8px 5px 0;'><span style='display:inline-block;")
+             .append("width:18px;height:18px;line-height:18px;border-radius:9px;text-align:center;")
+             .append("font-size:10px;font-weight:bold;color:#FFFFFF;background-color:").append(accent)
+             .append(";'>").append(i + 1).append("</span></td>")
+             .append("<td valign='top' style='padding:0 0 5px;font-size:12px;line-height:18px;color:")
+             .append(TEXT).append(";'>").append(steps[i]).append("</td></tr></table>");
         }
+        h.append("</td></tr></table>");
 
-        StringBuilder sb = new StringBuilder();
+        h.append(styledTable(rows)).append("</td></tr></table>");
+        return h.toString();
+    }
 
-        sb.append("<table style='border-collapse:collapse;width:100%;font-family:Arial,sans-serif;font-size:12px;table-layout:fixed;'>");
-
-        sb.append("<tr style='background:#f2f2f2;'>");
-        for (String col : rows.get(0).keySet()) {
-            sb.append("<th style='border:1px solid #ccc;padding:6px;text-align:left;'>")
-                    .append(escape(col))
-                    .append("</th>");
-        }
-        sb.append("</tr>");
-
-        for (Map<String, Object> row : rows) {
-            sb.append("<tr>");
-
-            for (Map.Entry<String, Object> cell : row.entrySet()) {
-                String col = cell.getKey();
-                String value = cell.getValue() == null ? "" : String.valueOf(cell.getValue());
-
-                String style = "border:1px solid #ccc;padding:6px;vertical-align:top;"
-                        + "white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;";
-
-                if ("job_message".equalsIgnoreCase(col) || "error_message".equalsIgnoreCase(col)) {
-                    style += "max-width:260px;width:260px;";
-                    value = wrapText(value, 55);
+    private static String styledTable(List<Map<String, Object>> rows) {
+        List<String> columns = new java.util.ArrayList<>(rows.get(0).keySet());
+        // Give message columns room only when they actually hold text.
+        java.util.Set<String> wideColumns = new java.util.HashSet<>();
+        for (String col : columns) {
+            if (!MESSAGE_COLUMNS.contains(col.toLowerCase(java.util.Locale.ROOT))) continue;
+            for (Map<String, Object> row : rows) {
+                Object v = row.get(col);
+                if (v != null && !String.valueOf(v).isBlank()) {
+                    wideColumns.add(col);
+                    break;
                 }
-
-                sb.append("<td style='").append(style).append("'>")
-                        .append(escape(value))
-                        .append("</td>");
             }
-
-            sb.append("</tr>");
         }
-
-        sb.append("</table>");
-        return sb.toString();
+        StringBuilder h = new StringBuilder();
+        h.append("<table border='0' cellpadding='0' cellspacing='0' width='100%' ")
+         .append("style='width:100%;border-collapse:collapse;table-layout:auto;'>")
+         .append("<tr bgcolor='#EDF3FA' style='background-color:#EDF3FA;'>");
+        for (String col : columns) {
+            h.append("<th align='left' style='font-family:Arial,sans-serif;color:#536680;font-size:10px;")
+             .append("line-height:15px;text-align:left;padding:8px 6px;overflow-wrap:anywhere;'>")
+             .append(escape(col)).append("</th>");
+        }
+        h.append("</tr>");
+        for (int i = 0; i < rows.size(); i++) {
+            Map<String, Object> row = rows.get(i);
+            h.append(i % 2 == 0
+                    ? "<tr bgcolor='#FFFFFF' style='background-color:#FFFFFF;'>"
+                    : "<tr bgcolor='#F7FAFD' style='background-color:#F7FAFD;'>");
+            for (String col : columns) {
+                Object value = row.get(col);
+                String text = value == null ? "" : String.valueOf(value);
+                String key = col.toLowerCase(java.util.Locale.ROOT);
+                boolean message = wideColumns.contains(col);
+                h.append("<td valign='top' style='font-family:Arial,sans-serif;font-size:10px;color:#30415A;")
+                 .append("line-height:16px;padding:8px 6px;border-bottom:1px solid #F0F3F8;")
+                 .append(message ? "width:34%;color:#7A3B3B;" : "")
+                 .append("overflow-wrap:anywhere;word-break:break-word;'>")
+                 .append(STATUS_COLUMNS.contains(key) ? statusBadge(text) : escape(text))
+                 .append("</td>");
+            }
+            h.append("</tr>");
+        }
+        h.append("</table>");
+        return h.toString();
     }
 
-    private static String wrapText(String text, int maxLineLength) {
-        if (text == null || text.isBlank()) {
-            return "";
+    private static String statusBadge(String status) {
+        String s = status.toUpperCase(java.util.Locale.ROOT);
+        String fg;
+        String bg;
+        if (s.equals("FAILED") || s.equals("ERROR") || s.contains("STOPPED") || s.equals("NO_BATCH_FOUND")) {
+            fg = "#C2403F";
+            bg = "#FDECEC";
+        } else if (s.equals("SUSPENDED") || s.equals("RUNNING") || s.equals("PENDING")) {
+            fg = "#A86A0C";
+            bg = "#FDF3E1";
+        } else if (s.equals("DONE") || s.equals("SUCCESS") || s.equals("OK")) {
+            fg = GREEN;
+            bg = "#E3F6F1";
+        } else {
+            fg = "#536680";
+            bg = "#EEF1F6";
         }
+        return "<span style='display:inline-block;padding:1px 7px;border-radius:8px;font-size:9px;"
+                + "font-weight:bold;letter-spacing:.3px;white-space:nowrap;color:" + fg + ";background-color:"
+                + bg + ";'>" + escape(status) + "</span>";
+    }
 
-        StringBuilder sb = new StringBuilder();
-        int count = 0;
-
-        for (String word : text.split("\\s+")) {
-            if (count + word.length() > maxLineLength) {
-                sb.append("\n");
-                count = 0;
-            }
-            sb.append(word).append(" ");
-            count += word.length() + 1;
-        }
-
-        return sb.toString().trim();
+    private static int size(List<Map<String, Object>> rows) {
+        return rows == null ? 0 : rows.size();
     }
 
     private static boolean hasRows(List<Map<String, Object>> rows) {
@@ -444,7 +517,8 @@ public class SemarchyAlertFunction {
         return s.replace("&", "&amp;")
                 .replace("<", "&lt;")
                 .replace(">", "&gt;")
-                .replace("\"", "&quot;");
+                .replace("\"", "&quot;")
+                .replace("'", "&#39;");
     }
 
     private static boolean isWeekend(ZonedDateTime dateTime) {
