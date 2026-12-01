@@ -17,6 +17,8 @@ Azure Functions (Java 17, Linux) qui surveillent le Customer Data Hub ELIS (Sema
 | `MONITORING_TIMEZONE` | `Europe/Paris` | les deux | Fuseau utilisé pour le test week-end et l'heure affichée. |
 | `SKIP_WEEKEND` | `true` | les deux | Pas d'exécution le samedi et le dimanche. |
 | `ENGINE_STOPPED_HOURS` | `8` | Morning Check | Alerte si aucun batch depuis ce nombre d'heures. |
+| `RUNNING_JOB_MAX_MINUTES` | `30` | Monitoring | Alerte si un job est RUNNING depuis plus de N minutes (mesuré depuis `job_start_date`). |
+| `RUNNING_JOB_EXCLUDED` | `Migration,NextBI,BVD,DNB_Batch` | Monitoring | Fragments de nom de job (séparés par des virgules, sans tenir compte de la casse) exclus de l'alerte RUNNING trop long : jobs de migration et batchs fournisseurs, longs par nature. Vide = aucun job exclu. |
 | `STUCK_MINUTES` | `60` | Morning Check | Alerte si un job est RUNNING / PENDING depuis plus de N minutes (mesuré depuis `job_start_date`). |
 | `STATEMENT_TIMEOUT_SECONDS` | `120` | Morning Check | `statement_timeout` PostgreSQL de la session. |
 | `DETAIL_MAX_ROWS` | `30` | Morning Check | Nombre maximum de lignes par tableau dans le mail. |

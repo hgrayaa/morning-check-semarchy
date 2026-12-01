@@ -34,6 +34,14 @@ public class SemarchyAlertFunction {
 
     private static final int RUNNING_JOB_MAX_MINUTES =
             Integer.parseInt(getenv("RUNNING_JOB_MAX_MINUTES", "30"));
+
+    /**
+     * Long batch jobs that may legitimately run for more than RUNNING_JOB_MAX_MINUTES and must
+     * not raise the "RUNNING too long" alert. Comma-separated fragments of the job name,
+     * case-insensitive (e.g. "Migration" excludes JI_Account_Migration, JI_MasterList_Migration...).
+     */
+    private static final List<String> RUNNING_JOB_EXCLUDED =
+            parseList(getenv("RUNNING_JOB_EXCLUDED", "Migration,NextBI,BVD,DNB_Batch"));
     
     private static final boolean SKIP_WEEKEND =
         Boolean.parseBoolean(getenv("SKIP_WEEKEND", "true"));
@@ -75,8 +83,31 @@ public class SemarchyAlertFunction {
               on mdl."uuid" = mib.o_datalocation
             where mib.status = 'RUNNING'
               and mib.job_start_date < now() - (%d * interval '1 minute')
+              %s
             order by mib.job_start_date asc;
-            """.formatted(minutes);
+            """.formatted(minutes, excludedJobsFilter(RUNNING_JOB_EXCLUDED));
+    }
+
+    /** "and not (job_name ilike any (array['%migration%', ...]))", or "" when nothing is excluded. */
+    static String excludedJobsFilter(List<String> fragments) {
+        if (fragments.isEmpty()) return "";
+        StringBuilder patterns = new StringBuilder();
+        for (String f : fragments) {
+            // Escape LIKE wildcards (backslash is PostgreSQL's default LIKE escape) and quotes.
+            String literal = f.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                    .replace("'", "''");
+            if (patterns.length() > 0) patterns.append(", ");
+            patterns.append("'%").append(literal).append("%'");
+        }
+        return "and not (coalesce(mib.job_name,'') ilike any (array[" + patterns + "]))";
+    }
+
+    private static List<String> parseList(String csv) {
+        List<String> out = new java.util.ArrayList<>();
+        for (String part : csv.split(",")) {
+            if (!part.isBlank()) out.add(part.trim());
+        }
+        return out;
     }
 
     private static final String SQL_DATA_NOTIF_ERRORS = """
@@ -187,7 +218,8 @@ public class SemarchyAlertFunction {
 
             log.info("JOB_BLOCKED_MINUTES=" + JOB_BLOCKED_MINUTES);
             log.info("blockedJobs size = " + (blockedJobs == null ? -1 : blockedJobs.size()));
-            log.info("RUNNING_JOB_MAX_MINUTES=" + RUNNING_JOB_MAX_MINUTES);
+            log.info("RUNNING_JOB_MAX_MINUTES=" + RUNNING_JOB_MAX_MINUTES
+                    + ", RUNNING_JOB_EXCLUDED=" + RUNNING_JOB_EXCLUDED);
             log.info("runningLongJobs size = " + (runningLongJobs == null ? -1 : runningLongJobs.size()));
 
             List<Map<String, Object>> notifErrors =
@@ -347,7 +379,10 @@ public class SemarchyAlertFunction {
                     "V&eacute;rifier le job RUNNING et sa t&acirc;che courante (<b>cur_task_name</b>, "
                             + "<b>cur_task_start_date</b>).",
                     "Contr&ocirc;ler <b>job_message</b>.",
-                    "Si le job est bloqu&eacute;, analyser les logs applicatifs puis le relancer si n&eacute;cessaire."}));
+                    "Si le job est bloqu&eacute;, analyser les logs applicatifs puis le relancer si n&eacute;cessaire.",
+                    "Jobs longs exclus de cette r&egrave;gle (RUNNING_JOB_EXCLUDED) : "
+                            + (RUNNING_JOB_EXCLUDED.isEmpty() ? "aucun"
+                               : escape(String.join(", ", RUNNING_JOB_EXCLUDED))) + "."}));
         }
         if (hasRows(notifErrors)) {
             h.append(card("Data Notifications en erreur ou suspendues", notifErrors, PINK, new String[]{
